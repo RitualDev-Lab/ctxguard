@@ -41,6 +41,10 @@ type PayloadStats struct {
 	BreakpointsInjected int      `json:"breakpoints_injected"`
 	ToolsSorted         int      `json:"tools_sorted"`
 	FoldedBlocks        int      `json:"folded_blocks"`
+	ImagesScanned       int      `json:"images_scanned"`
+	ImagesDeduped       int      `json:"images_deduped"`
+	ExifBytesStripped   int      `json:"exif_bytes_stripped"`
+	OversizedImages     int      `json:"oversized_images"`
 	SystemHash          string   `json:"system_hash"`
 	ToolsHash           string   `json:"tools_hash"`
 }
@@ -222,8 +226,9 @@ func AlignAndRedactPayload(body []byte, prefixAlign bool, redact bool) ([]byte, 
 		}
 	}
 
+	seenImages := map[string]int{}
 	if msgs, ok := doc["messages"].([]any); ok {
-		for _, item := range msgs {
+		for msgIdx, item := range msgs {
 			msg, ok := item.(map[string]any)
 			if !ok {
 				continue
@@ -233,18 +238,20 @@ func AlignAndRedactPayload(body []byte, prefixAlign bool, redact bool) ([]byte, 
 			case string:
 				msg["content"] = recordRedact(content, isToolRole)
 			case []any:
-				for _, partItem := range content {
+				for pIdx, partItem := range content {
 					part, ok := partItem.(map[string]any)
 					if !ok {
 						continue
 					}
+					part = GuardImagePart(part, msgIdx, seenImages, &stats)
 					isToolResult := part["type"] == "tool_result"
 					if txt, ok := part["content"].(string); ok {
 						part["content"] = recordRedact(txt, isToolResult)
 					}
-					if txt, ok := part["text"].(string); ok {
+					if txt, ok := part["text"].(string); ok && part["type"] != "image" {
 						part["text"] = recordRedact(txt, isToolResult)
 					}
+					content[pIdx] = part
 				}
 			}
 		}

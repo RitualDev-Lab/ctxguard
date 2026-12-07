@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { groupCompilerDiagnostics, looksLikeDiagnostics } from "../payload/diagnostics.js";
+import { looksLikeGitDiff, sliceSemanticGitDiff } from "../payload/git-diff.js";
+import { foldStructuredProtocol } from "../payload/schema-fold.js";
 import { type RedactionReport, redactSecrets } from "../security/redact.js";
 import type { OptimizeResult, ReadFileOptions } from "../types.js";
 
@@ -101,8 +104,25 @@ function isDisposableNoise(line: string): boolean {
   );
 }
 
-export function compactLogText(raw: string, maxTokens?: number): OptimizeResult {
+export function compactLogText(
+  raw: string,
+  maxTokens?: number,
+  workspaceDir?: string,
+): OptimizeResult {
   const redaction = redactSecrets(raw);
+
+  if (looksLikeGitDiff(redaction.text)) {
+    let diffOut = sliceSemanticGitDiff(redaction.text, workspaceDir);
+    if (maxTokens) diffOut = enforceTokenBudget(diffOut, maxTokens).text;
+    return buildResult(raw, diffOut, "semantic_diff", false, redaction);
+  }
+
+  if (looksLikeDiagnostics(redaction.text)) {
+    let diagOut = groupCompilerDiagnostics(redaction.text);
+    if (maxTokens) diagOut = enforceTokenBudget(diagOut, maxTokens).text;
+    return buildResult(raw, diagOut, "diagnostics_group", false, redaction);
+  }
+
   const cleaned: string[] = [];
   let noiseDropped = 0;
 
@@ -192,16 +212,23 @@ function foldJsonValue(val: unknown, depth: number, maxDepth = 3, maxArray = 4):
 export function foldJsonText(raw: string, maxTokens?: number): OptimizeResult {
   const redaction = redactSecrets(raw);
   let output: string;
+  let mode = "json_fold";
   try {
     const parsed = JSON.parse(redaction.text);
-    output = JSON.stringify(foldJsonValue(parsed, 0), null, 2);
+    const structured = foldStructuredProtocol(parsed);
+    if (structured.matched) {
+      output = JSON.stringify(structured.result, null, 2);
+      mode = "schema_fold";
+    } else {
+      output = JSON.stringify(foldJsonValue(parsed, 0), null, 2);
+    }
   } catch {
     return compactLogText(raw, maxTokens);
   }
   if (maxTokens) {
     output = enforceTokenBudget(output, maxTokens).text;
   }
-  return buildResult(raw, output, "json_fold", false, redaction);
+  return buildResult(raw, output, mode, false, redaction);
 }
 
 const CODE_EXTS = new Set([
@@ -440,7 +467,12 @@ export class FallbackEngine {
   compactLog(
     raw: string,
     maxTokens?: number,
-    options?: { sessionId?: string; turn?: number; adaptiveBudget?: boolean },
+    options?: {
+      sessionId?: string;
+      turn?: number;
+      adaptiveBudget?: boolean;
+      workspaceDir?: string;
+    },
   ): OptimizeResult {
     const { effectiveCap, resolvedTurn } = this.resolveTurnBudget(
       options?.sessionId ?? "default",
@@ -448,7 +480,7 @@ export class FallbackEngine {
       options?.turn,
       Boolean(options?.adaptiveBudget),
     );
-    const res = compactLogText(raw, effectiveCap);
+    const res = compactLogText(raw, effectiveCap, options?.workspaceDir);
     return {
       ...res,
       turn: resolvedTurn,

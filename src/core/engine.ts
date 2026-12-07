@@ -302,6 +302,7 @@ export class CtxGuardEngine {
           sessionId,
           turn,
           adaptiveBudget: useAdaptive,
+          workspaceDir: this.workspaceDir,
         });
       }
     } else {
@@ -309,6 +310,7 @@ export class CtxGuardEngine {
         sessionId,
         turn,
         adaptiveBudget: useAdaptive,
+        workspaceDir: this.workspaceDir,
       });
     }
 
@@ -385,11 +387,11 @@ export class CtxGuardEngine {
         "compact:code",
       );
     }
-    if (mode === "log") {
+    if (mode === "log" || mode === "diff" || mode === "diagnostics") {
       return this.compactLog(
         raw,
         options.maxTokens,
-        "compact:log",
+        `compact:${mode}`,
         options.userId,
         options.sessionId,
         options.turn,

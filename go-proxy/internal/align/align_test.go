@@ -1,6 +1,7 @@
 package align
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -109,5 +110,36 @@ func TestExtractUsageAndCacheMissAttribution(t *testing.T) {
 	prom := reg.PrometheusText()
 	if !strings.Contains(prom, "ctxguard_provider_cache_creation_tokens_total 2400") {
 		t.Fatalf("missing cache creation prometheus metric:\n%s", prom)
+	}
+}
+
+func TestVisionGuardStripsExifAndDedupesImages(t *testing.T) {
+	// Synthetic JPEG: SOI (FF D8) + APP1 EXIF segment (FF E1 00 08 'E''x''i''f' 00 00) + EOI (FF D9)
+	jpegWithExif := []byte{0xff, 0xd8, 0xff, 0xe1, 0x00, 0x08, 'E', 'x', 'i', 'f', 0x00, 0x00, 0xff, 0xd9}
+	jpegClean := []byte{0xff, 0xd8, 0xff, 0xd9}
+	b1 := base64.StdEncoding.EncodeToString(jpegWithExif)
+	b2 := base64.StdEncoding.EncodeToString(jpegClean)
+
+	raw := map[string]any{
+		"messages": []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/jpeg", "data": b1}},
+					map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/jpeg", "data": b2}},
+				},
+			},
+		},
+	}
+	rawBytes, _ := json.Marshal(raw)
+	outBytes, stats, err := AlignAndRedactPayload(rawBytes, true, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if stats.ImagesScanned != 2 || stats.ExifBytesStripped != 10 || stats.ImagesDeduped != 1 {
+		t.Fatalf("unexpected vision stats: %+v", stats)
+	}
+	if !strings.Contains(string(outBytes), "duplicate screenshot") {
+		t.Fatalf("expected duplicate screenshot marker in %s", string(outBytes))
 	}
 }

@@ -49,7 +49,7 @@ OPTIONS:
   --start <line>            1-based start line for 'read'
   --end <line>              1-based end line for 'read'
   --full                    Bypass AST skeleton on first read
-  --mode <auto|log|json|code> Compaction mode for 'compact' (default: auto)
+  --mode <auto|log|json|code|diff|diagnostics> Compaction mode for 'compact' (default: auto)
   --port <n>                HTTP port for proxy / dashboard (default: 4870)
   --host <addr>             HTTP bind host (default: 127.0.0.1)
   --upstream <url>          Upstream LLM API base URL (default: https://api.anthropic.com)
@@ -273,7 +273,9 @@ async function main(): Promise<void> {
           | "auto"
           | "log"
           | "json"
-          | "code";
+          | "code"
+          | "diff"
+          | "diagnostics";
         const res = await engine.compactAuto(raw, {
           mode: modeRaw,
           maxTokens: getNumFlag(args, "--max-tokens"),

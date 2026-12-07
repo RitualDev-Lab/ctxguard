@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod audit;
+pub mod diagnostics;
 pub mod diff_cache;
+pub mod diff_slice;
 pub mod json_fold;
 pub mod log_compact;
 pub mod policy;
@@ -10,7 +12,9 @@ pub mod tokenizer;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use ast::{outline_code, AstLanguage, SkeletonOptions};
+use diagnostics::{group_compiler_diagnostics, looks_like_diagnostics};
 use diff_cache::{DiffCacheOutcome, SessionDiffCache};
+use diff_slice::{looks_like_git_diff, slice_semantic_git_diff};
 use json_fold::{fold_json_str, JsonFoldOptions};
 use log_compact::{compact_log, LogCompactionOptions};
 use redact::redact_secrets;
@@ -285,7 +289,16 @@ impl ContextEngine {
         let (effective_cap, resolved_turn) =
             self.resolve_budget(session_id, max_tokens, turn, adaptive);
         let red = redact_secrets(raw);
-        let compacted = compact_log(&red.text, &LogCompactionOptions::default());
+        let (compacted, mode) = if looks_like_git_diff(&red.text) {
+            (slice_semantic_git_diff(&red.text), "semantic_diff")
+        } else if looks_like_diagnostics(&red.text) {
+            (group_compiler_diagnostics(&red.text), "diagnostics_group")
+        } else {
+            (
+                compact_log(&red.text, &LogCompactionOptions::default()),
+                "log_compact",
+            )
+        };
         let final_out = match effective_cap {
             Some(cap) => enforce_token_budget(&compacted, cap, self.encoding).0,
             None => compacted,
@@ -293,7 +306,7 @@ impl ContextEngine {
         OptimizeResponse::from_texts(
             raw,
             final_out,
-            "log_compact",
+            mode,
             false,
             red.redactions_count,
             red.redacted_types,
