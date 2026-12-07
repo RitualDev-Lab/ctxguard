@@ -1,0 +1,59 @@
+{
+  "name": "@ritualdev-lab/ctxguard",
+  "mcpName": "io.github.RitualDev-Lab/ctxguard",
+  "version": "0.1.0",
+  "description": "Smart MCP Context & Shell Proxy reducing coding-agent cache-read token bloat via Tree-sitter AST skeletons, log deduplication, token budgeting, and SHA-256 session diff caching.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "ctxguard": "dist/cli.js"
+  },
+  "files": ["dist", "README.md", "LICENSE", "SKILL.md"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "tsc",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js",
+    "test": "tsx --test tests/*.test.ts",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "check": "biome check ."
+  },
+  "keywords": [
+    "ctxguard",
+    "mcp",
+    "context-optimization",
+    "prompt-caching",
+    "tree-sitter",
+    "tiktoken",
+    "claude-code",
+    "ai-agents"
+  ],
+  "author": "RitualDev Lab <developer@ritualdev.in>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RitualDev-Lab/ctxguard.git"
+  },
+  "bugs": {
+    "url": "https://github.com/RitualDev-Lab/ctxguard/issues"
+  },
+  "homepage": "https://github.com/RitualDev-Lab/ctxguard#readme",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/node": "^22.13.10",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
