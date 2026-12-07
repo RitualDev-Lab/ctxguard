@@ -214,7 +214,7 @@ fn main() {
                 let decision = if kind == "command" {
                     evaluate_command_policy(&target, &policy)
                 } else {
-                    evaluate_path_policy(Path::new(ws_root), Path::new(&target), &policy)
+                    evaluate_path_policy(Path::new(ws_root), &target, &policy)
                 };
                 let resp = RpcResponse {
                     id,
