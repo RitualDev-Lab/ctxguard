@@ -3,8 +3,29 @@ import os from "node:os";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
+import {
+  type FleetClientId,
+  type FleetClientResult,
+  type FleetInitOptions,
+  type FleetInitReport,
+  SUPPORTED_FLEET_CLIENTS,
+  discoverAndWireFleet,
+  formatFleetReport,
+  verifyClientConfig,
+} from "../integrations/fleet.js";
 import { SAMPLE_CTXGUARD_TOML } from "../security/policy.js";
 import { generateSkillMarkdown } from "../skill/generator.js";
+
+export {
+  type FleetClientId,
+  type FleetClientResult,
+  type FleetInitOptions,
+  type FleetInitReport,
+  SUPPORTED_FLEET_CLIENTS,
+  discoverAndWireFleet,
+  formatFleetReport,
+  verifyClientConfig,
+};
 
 export interface ClaudeHookPayload {
   hook_event_name?: string;

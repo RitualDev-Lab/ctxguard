@@ -6,6 +6,7 @@ import {
   findRustCoreBinary,
   platformPackageName,
 } from "../core/engine.js";
+import { discoverAndWireFleet } from "../integrations/fleet.js";
 
 export interface DoctorCheckItem {
   name: string;
@@ -93,6 +94,16 @@ export async function runDoctor(
       name: "agent_hooks",
       status: hasClaude && hasMcp ? "ok" : "warn",
       detail: `claude_hooks=${hasClaude}, mcp_json=${hasMcp}`,
+    });
+
+    const fleetScan = discoverAndWireFleet(workspaceDir, { dryRun: true });
+    checks.push({
+      name: "fleet_clients",
+      status: fleetScan.summary.discovered > 0 ? "ok" : "warn",
+      detail: `discovered=${fleetScan.summary.discovered}/${fleetScan.summary.total_supported} (${fleetScan.clients
+        .filter((c) => c.detected)
+        .map((c) => c.id)
+        .join(", ")})`,
     });
 
     const summary = engine.metrics.summarize(10);

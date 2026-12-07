@@ -17,8 +17,13 @@ import {
   formatHandoffMarkdown,
   verifyHandoffCapsule,
 } from "./handoff/capsule.js";
-import { installIntegrations, processClaudeHook } from "./hooks/claude.js";
+import { processClaudeHook } from "./hooks/claude.js";
 import { PersistentSemanticIndex } from "./index/semantic-index.js";
+import {
+  type FleetClientId,
+  discoverAndWireFleet,
+  formatFleetReport,
+} from "./integrations/fleet.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
 import {
@@ -59,7 +64,7 @@ COMMANDS:
   policy check <target>     Evaluate ctxguard.toml sandbox policy against path or command
   policy optimize [--apply] Tune compression rules from audit/metrics logs
   policy sync <src>         Verify and apply signed remote ctxguard.toml policy bundle
-  init [opts]               Install Claude Code settings.json hooks, .mcp.json, SKILL.md & policy
+  init [opts]               Auto-discover, wire & verify all 8 AI coding clients + SKILL.md & policy
   stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
 OPTIONS:
@@ -81,6 +86,9 @@ OPTIONS:
   --write                   Write generated SKILL.md to disk in 'skill' command
   --policy                  Write starter ctxguard.toml policy file during 'init'
   --claude-global           Install hook into ~/.claude/settings.json during 'init'
+  --all                     Wire every supported client (Cursor, Windsurf, Cline/Roo, OpenCode, Copilot, Codex, Antigravity)
+  --clients <list>          Comma-separated client IDs for 'init'
+  --dry-run                 Preview fleet onboarding changes without writing files
   --json                    Machine-readable JSON output
   --stats                   Print savings metrics summary to stderr after wrap/read
   -h, --help                Show help
@@ -580,20 +588,25 @@ async function main(): Promise<void> {
       }
       case "init": {
         const useGlobal = args.includes("--claude-global");
-        const created = installIntegrations(process.cwd(), {
+        const clientsRaw = getFlagValue(args, "--clients");
+        const clients = clientsRaw
+          ? (clientsRaw
+              .split(",")
+              .map((c) => c.trim())
+              .filter(Boolean) as FleetClientId[])
+          : undefined;
+        const report = discoverAndWireFleet(process.cwd(), {
           claudeGlobal: useGlobal,
-          claudeLocal: !useGlobal,
-          mcpConfig: true,
+          wireAll: args.includes("--all"),
+          clients,
+          dryRun: args.includes("--dry-run"),
           skill: true,
           policy: args.includes("--policy"),
         });
         if (args.includes("--json")) {
-          console.log(JSON.stringify({ installed: created }, null, 2));
+          console.log(JSON.stringify(report, null, 2));
         } else {
-          console.log("⚡ Initialized ctxguard integrations:");
-          for (const f of created) {
-            console.log(`  • ${f}`);
-          }
+          console.log(formatFleetReport(report));
         }
         break;
       }

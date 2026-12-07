@@ -9,5 +9,8 @@
     "type": "git",
     "url": "git+https://github.com/RitualDev-Lab/ctxguard.git"
   },
-  "files": ["bin"]
+  "files": ["bin"],
+  "publishConfig": {
+    "access": "public"
+  }
 }

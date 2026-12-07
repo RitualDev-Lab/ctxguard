@@ -5,6 +5,11 @@
   "version": "0.1.0",
   "publisher": "ritualdev-lab",
   "license": "MIT",
+  "homepage": "https://github.com/RitualDev-Lab/ctxguard#readme",
+  "bugs": {
+    "url": "https://github.com/RitualDev-Lab/ctxguard/issues"
+  },
+  "keywords": ["ctxguard", "mcp", "tokens", "prompt-cache", "security", "telemetry"],
   "repository": {
     "type": "git",
     "url": "https://github.com/RitualDev-Lab/ctxguard.git"

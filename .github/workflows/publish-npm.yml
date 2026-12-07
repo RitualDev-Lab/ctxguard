@@ -10,7 +10,58 @@ permissions:
   id-token: write
 
 jobs:
+  build-native:
+    name: Build Platform Native Binaries (${{ matrix.pkg }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pkg: ctxguard-linux-x64
+            goos: linux
+            goarch: amd64
+            ext: ""
+          - os: windows-latest
+            pkg: ctxguard-win32-x64
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+          - os: macos-latest
+            pkg: ctxguard-darwin-arm64
+            goos: darwin
+            goarch: arm64
+            ext: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Setup Go Toolchain
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22"
+
+      - name: Build Rust Core & Go Proxy
+        shell: bash
+        run: |
+          cargo build --release --bin ctxguard-core
+          cd go-proxy
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -ldflags="-s -w" -o ../target/release/ctxguard-proxy${{ matrix.ext }} ./cmd/ctxguard-proxy
+          cd ..
+          node scripts/build-platform-packages.mjs target/release
+
+      - name: Upload Staged Platform Package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449a917e0f91d89e81b77 # v4.6.2
+        with:
+          name: ${{ matrix.pkg }}
+          path: packages/${{ matrix.pkg }}/bin
+
   publish-npm:
+    needs: build-native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,6 +71,22 @@ jobs:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
           cache: "npm"
+
+      - name: Download Platform Binary Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: packages-artifacts
+
+      - name: Restore Staged Native Binaries & Inject optionalDependencies
+        shell: bash
+        run: |
+          for pkg in ctxguard-linux-x64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
+            if [ -d "packages-artifacts/${pkg}" ]; then
+              mkdir -p "packages/${pkg}/bin"
+              cp -r packages-artifacts/${pkg}/* "packages/${pkg}/bin/"
+            fi
+          done
+          node scripts/build-platform-packages.mjs target/release --inject-optional-deps
 
       - name: Install, Lint, Build, and Test
         run: |
@@ -46,6 +113,15 @@ jobs:
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Publish Platform Packages to npm
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for pkg in ctxguard-linux-x64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
+            npm publish "packages/${pkg}" --provenance --access public || true
+          done
 
       - name: Publish @ritualdev-lab/ctxguard to npm
         if: steps.check.outputs.should_publish == 'true'

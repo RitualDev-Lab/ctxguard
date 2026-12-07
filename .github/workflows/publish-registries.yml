@@ -1,0 +1,119 @@
+name: Publish Ecosystem Registries (VS Code, Open VSX, MCP, Homebrew)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  vscode-and-openvsx:
+    name: Package & Publish VS Code Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Build & Package vscode-ctxguard (.vsix)
+        working-directory: vscode-extension
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run build
+          npx --yes @vscode/vsce package --out vscode-ctxguard.vsix
+
+      - name: Publish to VS Code Marketplace
+        working-directory: vscode-extension
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "${VSCE_PAT}" ]; then
+            echo "VSCE_PAT not configured; skipping VS Code Marketplace publish."
+            exit 0
+          fi
+          npx --yes @vscode/vsce publish -p "${VSCE_PAT}" --packagePath vscode-ctxguard.vsix
+
+      - name: Publish to Open VSX Registry
+        working-directory: vscode-extension
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ -z "${OVSX_PAT}" ]; then
+            echo "OVSX_PAT not configured; skipping Open VSX publish."
+            exit 0
+          fi
+          npx --yes ovsx publish vscode-ctxguard.vsix -p "${OVSX_PAT}"
+
+      - name: Attach .vsix to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          files: vscode-extension/vscode-ctxguard.vsix
+
+  mcp-registry:
+    name: Validate & Publish Official MCP Registry (server.json)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate server.json Manifest
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import assert from "node:assert/strict";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf-8"));
+            const srv = JSON.parse(fs.readFileSync("server.json", "utf-8"));
+            assert.equal(srv.name, pkg.mcpName);
+            assert.equal(srv.version, pkg.version);
+            assert.equal(srv.packages[0].identifier, pkg.name);
+            console.log("Verified server.json:", srv.name, srv.version);
+          '
+
+      - name: Publish to Official MCP Registry via GitHub OIDC
+        if: github.event_name == 'release'
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar -xz mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish
+
+  homebrew-tap:
+    name: Update Homebrew Tap Formula
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Render Formula/ctxguard.rb
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          node scripts/generate-homebrew-formula.mjs --version "${VER}" --out packaging/homebrew/ctxguard.rb
+          head -n 25 packaging/homebrew/ctxguard.rb
+
+      - name: Push Formula to ritualdev-lab/homebrew-tap
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping Homebrew tap push."
+            exit 0
+          fi
+          VER=$(node -p "require('./package.json').version")
+          MAC_SHA=$(curl -fsSL "https://github.com/RitualDev-Lab/ctxguard/releases/download/v${VER}/ctxguard-macos-arm64.tar.gz.sha256" | awk '{print $1}' || echo "REPLACE_WITH_MACOS_ARM64_SHA256")
+          LIN_SHA=$(curl -fsSL "https://github.com/RitualDev-Lab/ctxguard/releases/download/v${VER}/ctxguard-linux-x86_64.tar.gz.sha256" | awk '{print $1}' || echo "REPLACE_WITH_LINUX_X64_SHA256")
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/RitualDev-Lab/homebrew-tap.git" /tmp/tap
+          node scripts/generate-homebrew-formula.mjs --version "${VER}" --macos-sha256 "${MAC_SHA}" --linux-sha256 "${LIN_SHA}" --out /tmp/tap/Formula/ctxguard.rb
+          cd /tmp/tap
+          git config user.name "ritualdev-bot"
+          git config user.email "bot@ritualdev.in"
+          git add Formula/ctxguard.rb
+          git commit -m "chore: update ctxguard to v${VER}" || true
+          git push
