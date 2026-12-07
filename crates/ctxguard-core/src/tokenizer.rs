@@ -42,7 +42,7 @@ pub fn enforce_token_budget(
 
     if max_tokens < 32 {
         let truncated = bpe
-            .decode(tokens[..max_tokens].to_vec())
+            .decode(&tokens[..max_tokens])
             .unwrap_or_else(|_| text.chars().take(max_tokens * 3).collect());
         let kept_tokens = count_tokens(&truncated, encoding);
         return (truncated, raw_tokens, kept_tokens, true);
@@ -53,13 +53,9 @@ pub fn enforce_token_budget(
     let head_budget = (budget_for_content * 35) / 100;
     let tail_budget = budget_for_content.saturating_sub(head_budget);
 
-    let head_text = bpe
-        .decode(tokens[..head_budget].to_vec())
-        .unwrap_or_default();
+    let head_text = bpe.decode(&tokens[..head_budget]).unwrap_or_default();
     let tail_start = raw_tokens.saturating_sub(tail_budget);
-    let tail_text = bpe
-        .decode(tokens[tail_start..].to_vec())
-        .unwrap_or_default();
+    let tail_text = bpe.decode(&tokens[tail_start..]).unwrap_or_default();
 
     let omitted_tokens = raw_tokens.saturating_sub(head_budget + tail_budget);
     let combined = format!(
