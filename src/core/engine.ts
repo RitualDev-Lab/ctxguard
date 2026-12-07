@@ -197,6 +197,10 @@ export class CtxGuardEngine {
     this.policy = loadWorkspacePolicy(workspaceDir);
   }
 
+  get rootDir(): string {
+    return this.workspaceDir;
+  }
+
   reloadPolicy(): CtxGuardPolicy {
     this.policy = loadWorkspacePolicy(this.workspaceDir);
     return this.policy;

@@ -6,6 +6,7 @@ pub mod json_fold;
 pub mod log_compact;
 pub mod policy;
 pub mod redact;
+pub mod semantic_index;
 pub mod tokenizer;
 
 use std::collections::HashMap;

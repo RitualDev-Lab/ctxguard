@@ -45,7 +45,7 @@ impl AstLanguage {
         None
     }
 
-    fn tree_sitter_language(self) -> Language {
+    pub fn tree_sitter_language(self) -> Language {
         match self {
             Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),

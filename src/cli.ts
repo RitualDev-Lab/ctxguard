@@ -10,7 +10,14 @@ import {
 } from "./bench/runner.js";
 import { CtxGuardEngine } from "./core/engine.js";
 import { formatDoctorReport, runDoctor } from "./doctor/checks.js";
+import {
+  type HandoffCapsule,
+  createHandoffCapsule,
+  formatHandoffMarkdown,
+  verifyHandoffCapsule,
+} from "./handoff/capsule.js";
 import { installIntegrations, processClaudeHook } from "./hooks/claude.js";
+import { PersistentSemanticIndex } from "./index/semantic-index.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
 import { generateSkillMarkdown } from "./skill/generator.js";
@@ -33,6 +40,9 @@ COMMANDS:
   dashboard [opts]          Start standalone live web telemetry dashboard (/dashboard)
   bench [file.jsonl]        Replay session logs with vs. without ctxguard and prove USD/cache savings
   doctor [opts]             Diagnose Rust/Go native binaries, hooks, policy, audit & proxy health
+  index [opts]              Build/refresh commit-keyed Semantic Repo Index (or --export/--import bundle)
+  symbol <name> [opts]      Query symbol definitions, callers (--callers), or impact (--impact)
+  handoff [opts]            Emit or --verify HMAC-signed Sub-Agent Context Handoff Capsule
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
   skill [opts]              Generate repo-tailored SKILL.md for coding agents
   audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
@@ -346,6 +356,76 @@ async function main(): Promise<void> {
           console.log(formatDoctorReport(report));
         }
         if (!report.healthy) process.exit(1);
+        break;
+      }
+      case "index": {
+        const idx = new PersistentSemanticIndex(process.cwd());
+        const importPath = getFlagValue(args, "--import");
+        const exportPath = getFlagValue(args, "--export");
+        if (importPath) {
+          const imported = idx.importBundle(path.resolve(process.cwd(), importPath));
+          console.log(
+            `Imported semantic index (${imported.file_count} files, ${imported.symbol_count} symbols, key=${imported.index_key})`,
+          );
+        } else if (exportPath) {
+          const { bundlePath, snapshot } = await idx.exportBundle(
+            path.resolve(process.cwd(), exportPath),
+          );
+          console.log(
+            `Exported team semantic bundle to ${bundlePath} (${snapshot.symbol_count} symbols)`,
+          );
+        } else {
+          const snap = await idx.refresh(args.includes("--force"));
+          if (args.includes("--json")) {
+            console.log(JSON.stringify(snap, null, 2));
+          } else {
+            console.log(
+              `ctxguard semantic index ready: key=${snap.index_key} files=${snap.file_count} symbols=${snap.symbol_count}`,
+            );
+          }
+        }
+        break;
+      }
+      case "symbol": {
+        const symName = args[1];
+        if (!symName || symName.startsWith("-")) {
+          console.error("Usage: ctxguard symbol <name> [--callers] [--impact] [--json]");
+          process.exit(1);
+        }
+        const idx = new PersistentSemanticIndex(process.cwd());
+        if (args.includes("--impact")) {
+          const report = await idx.analyzeImpact(symName);
+          console.log(JSON.stringify(report, null, 2));
+        } else if (args.includes("--callers")) {
+          const callers = await idx.findCallers(symName);
+          console.log(JSON.stringify(callers, null, 2));
+        } else {
+          const defs = await idx.findSymbol(symName);
+          console.log(JSON.stringify(defs, null, 2));
+        }
+        break;
+      }
+      case "handoff": {
+        const verifyPath = getFlagValue(args, "--verify");
+        if (verifyPath) {
+          const cap = JSON.parse(
+            fs.readFileSync(path.resolve(process.cwd(), verifyPath), "utf-8"),
+          ) as HandoffCapsule;
+          const res = verifyHandoffCapsule(cap);
+          console.log(JSON.stringify(res, null, 2));
+          if (!res.valid) process.exit(1);
+        } else {
+          const cap = await createHandoffCapsule(process.cwd(), engine, {
+            goal: getFlagValue(args, "--goal"),
+            sessionId: getFlagValue(args, "--session") ?? "cli",
+            maxTokens: getNumFlag(args, "--max-tokens"),
+          });
+          if (args.includes("--json")) {
+            console.log(JSON.stringify(cap, null, 2));
+          } else {
+            console.log(formatHandoffMarkdown(cap));
+          }
+        }
         break;
       }
       case "skill": {

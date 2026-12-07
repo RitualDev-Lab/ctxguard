@@ -74,6 +74,11 @@ npx @ritualdev-lab/ctxguard doctor
 
 # View cumulative savings, upstream provider cache_read ratio & USD saved
 npx @ritualdev-lab/ctxguard stats
+
+# Build/query commit-keyed Semantic Repo Index & emit sub-agent Handoff Capsule
+npx @ritualdev-lab/ctxguard index
+npx @ritualdev-lab/ctxguard symbol verifyToken --impact
+npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 ```
 
 ---
@@ -87,6 +92,9 @@ npx @ritualdev-lab/ctxguard stats
 - `ctx_fold_json` — Fold deep JSON payloads while keeping schemas and counts.
 - `ctx_stats` — Multi-user savings telemetry, USD saved, redactions, and cache hits.
 - `ctx_verify_audit` — Verify `.ctxguard/audit.jsonl` HMAC-SHA256 chain integrity.
+- `ctx_symbol` / `ctx_callers` / `ctx_impact` — Commit-keyed Semantic Repo Index & cross-file call graph queries.
+- `ctx_create_handoff` — Emit HMAC-signed Sub-Agent Context Handoff Capsules.
+- `ctx_find_tool` / `ctx_invoke_tool` — Lazy Schema Router multiplexing downstream MCP servers behind 2 meta-tools.
 
 ---
 

@@ -40,13 +40,15 @@ type PayloadStats struct {
 	RedactedTypes       []string `json:"redacted_types"`
 	BreakpointsInjected int      `json:"breakpoints_injected"`
 	ToolsSorted         int      `json:"tools_sorted"`
-	FoldedBlocks        int      `json:"folded_blocks"`
-	ImagesScanned       int      `json:"images_scanned"`
-	ImagesDeduped       int      `json:"images_deduped"`
-	ExifBytesStripped   int      `json:"exif_bytes_stripped"`
-	OversizedImages     int      `json:"oversized_images"`
-	SystemHash          string   `json:"system_hash"`
-	ToolsHash           string   `json:"tools_hash"`
+	FoldedBlocks           int      `json:"folded_blocks"`
+	ImagesScanned          int      `json:"images_scanned"`
+	ImagesDeduped          int      `json:"images_deduped"`
+	ExifBytesStripped      int      `json:"exif_bytes_stripped"`
+	OversizedImages        int      `json:"oversized_images"`
+	TombstonedBlocks       int      `json:"tombstoned_blocks"`
+	HistoryTokensReclaimed int      `json:"history_tokens_reclaimed"`
+	SystemHash             string   `json:"system_hash"`
+	ToolsHash              string   `json:"tools_hash"`
 }
 
 // ProviderUsage captures exact upstream Anthropic/OpenAI cache & token counters.
@@ -228,6 +230,7 @@ func AlignAndRedactPayload(body []byte, prefixAlign bool, redact bool) ([]byte, 
 
 	seenImages := map[string]int{}
 	if msgs, ok := doc["messages"].([]any); ok {
+		ApplySlidingHistoryWindow(msgs, 6, 360, prefixAlign, &stats)
 		for msgIdx, item := range msgs {
 			msg, ok := item.(map[string]any)
 			if !ok {

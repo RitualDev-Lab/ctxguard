@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
+import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
 import { SAMPLE_CTXGUARD_TOML } from "../security/policy.js";
 import { generateSkillMarkdown } from "../skill/generator.js";
 
@@ -134,6 +135,27 @@ export async function processClaudeHook(
       }
     }
     return {};
+  }
+
+  if (eventName === "PreToolUse" && toolName === "Task") {
+    const goal =
+      typeof input.prompt === "string"
+        ? input.prompt.slice(0, 240)
+        : typeof input.description === "string"
+          ? input.description
+          : "Execute delegated sub-agent task";
+    const capsule = await createHandoffCapsule(engine.rootDir, engine, {
+      goal,
+      sessionId: payload.session_id ?? "claude-subagent",
+      maxTokens: 900,
+    });
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        additionalContext: formatHandoffMarkdown(capsule),
+      },
+    };
   }
 
   if (eventName === "PostToolUse" && (toolName === "Bash" || toolName === "Read")) {

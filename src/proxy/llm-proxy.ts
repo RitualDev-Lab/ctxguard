@@ -7,6 +7,7 @@ import { redactSecrets } from "../security/redact.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
 import type { SavingsEvent } from "../types.js";
+import { applySlidingHistoryWindow } from "./history-window.js";
 import { type VisionGuardCounters, guardVisionContentPart } from "./vision-guard.js";
 
 export interface PrefixAlignStats {
@@ -22,6 +23,8 @@ export interface PrefixAlignStats {
   images_deduped: number;
   exif_bytes_stripped: number;
   oversized_images: number;
+  tombstoned_blocks: number;
+  history_tokens_reclaimed: number;
   system_hash: string;
   tools_hash: string;
 }
@@ -133,6 +136,7 @@ export function alignPromptPayload(
     prefixAlignment?: boolean;
     redactSecrets?: boolean;
     seenImageHashes?: Map<string, number>;
+    keepRecentMessages?: number;
   } = {},
 ): AlignedPayloadResult {
   const prefixAlignment = options.prefixAlignment ?? true;
@@ -203,7 +207,17 @@ export function alignPromptPayload(
     });
   }
 
+  let historyTombstoned = 0;
+  let historyReclaimed = 0;
   if (Array.isArray(cloned.messages)) {
+    const win = applySlidingHistoryWindow(cloned.messages, {
+      keepRecent: options.keepRecentMessages ?? 6,
+      injectBreakpoint: prefixAlignment,
+    });
+    historyTombstoned = win.tombstoned_blocks;
+    historyReclaimed = win.history_tokens_reclaimed;
+    breakpointsInjected += win.sliding_breakpoints_injected;
+
     cloned.messages = cloned.messages.map((msg, msgIdx) => {
       if (!msg || typeof msg !== "object") return msg;
       const msgRec = msg as Record<string, unknown>;
@@ -265,6 +279,8 @@ export function alignPromptPayload(
       images_deduped: visionCounters.images_deduped,
       exif_bytes_stripped: visionCounters.exif_bytes_stripped,
       oversized_images: visionCounters.oversized_images,
+      tombstoned_blocks: historyTombstoned,
+      history_tokens_reclaimed: historyReclaimed,
       system_hash: sha256Short(cloned.system),
       tools_hash: sha256Short(cloned.tools),
     },

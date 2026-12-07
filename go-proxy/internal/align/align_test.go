@@ -143,3 +143,34 @@ func TestVisionGuardStripsExifAndDedupesImages(t *testing.T) {
 		t.Fatalf("expected duplicate screenshot marker in %s", string(outBytes))
 	}
 }
+
+func TestSlidingHistoryWindowTombstonesStaleToolResults(t *testing.T) {
+	msgs := make([]any, 0, 10)
+	staleBody := strings.Repeat("old database dump line 1234567890\n", 25)
+	for i := 0; i < 9; i++ {
+		if i == 1 {
+			msgs = append(msgs, map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "tool_result", "content": staleBody},
+				},
+			})
+		} else {
+			msgs = append(msgs, map[string]any{
+				"role": "user",
+				"content": []any{map[string]any{"type": "text", "text": "short msg"}},
+			})
+		}
+	}
+	rawBytes, _ := json.Marshal(map[string]any{"messages": msgs})
+	outBytes, stats, err := AlignAndRedactPayload(rawBytes, true, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if stats.TombstonedBlocks != 1 || stats.HistoryTokensReclaimed == 0 || stats.BreakpointsInjected < 1 {
+		t.Fatalf("expected tombstoning & breakpoint injection, got: %+v", stats)
+	}
+	if !strings.Contains(string(outBytes), "ctxguard history-window: tombstoned stale tool_result") {
+		t.Fatalf("missing tombstone in output")
+	}
+}
