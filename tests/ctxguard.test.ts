@@ -527,4 +527,117 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.ok(doc.checks.some((c) => c.name === "hmac_audit_ledger" && c.status === "ok"));
     assert.equal(typeof platformPackageName("linux", "x64"), "string");
   });
+
+  it("folds OpenAPI, GraphQL, and DB query dumps with column stats and N=3 samples", async () => {
+    const dbDump = JSON.stringify({
+      rows: Array.from({ length: 300 }, (_, i) => ({
+        id: i + 1,
+        role: i % 2 === 0 ? "admin" : "viewer",
+        score: i % 10 === 0 ? null : i * 5,
+      })),
+    });
+    const dbRes = await engine.foldJson(dbDump);
+    assert.equal(dbRes.mode, "schema_fold");
+    assert.equal(dbRes.output.includes('"total_rows": 300'), true);
+    assert.equal(dbRes.output.includes('"sample_rows_kept": 3'), true);
+    assert.equal(dbRes.output.includes('"null_count": 30'), true);
+    assert.equal(dbRes.reduction_pct >= 85, true);
+
+    const openApi = JSON.stringify({
+      openapi: "3.1.0",
+      info: { title: "Gateway API", version: "1.0.0" },
+      paths: {
+        "/v1/tokens": {
+          get: { operationId: "getTokens" },
+          post: { operationId: "createToken" },
+        },
+      },
+    });
+    const oaRes = await engine.foldJson(openApi);
+    assert.equal(oaRes.mode, "schema_fold");
+    assert.equal(oaRes.output.includes("GET /v1/tokens — getTokens"), true);
+
+    const gql = JSON.stringify({
+      data: {
+        __schema: {
+          types: [
+            { name: "__Schema", kind: "OBJECT", fields: [] },
+            { name: "Query", kind: "OBJECT", fields: [{ name: "viewer" }, { name: "stats" }] },
+          ],
+        },
+      },
+    });
+    const gqlRes = await engine.foldJson(gql);
+    assert.equal(gqlRes.output.includes("graphql_introspection"), true);
+    assert.equal(gqlRes.output.includes("Query (OBJECT)"), true);
+  });
+
+  it("slices semantic git diffs cleanly and groups cascading compiler diagnostics", async () => {
+    const diff = [
+      "diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml",
+      "--- a/pnpm-lock.yaml",
+      "+++ b/pnpm-lock.yaml",
+      ...Array.from({ length: 40 }, (_, i) => `+  /pkg-${i}@1.0.${i}:`),
+      "diff --git a/src/auth.ts b/src/auth.ts",
+      "--- a/src/auth.ts",
+      "+++ b/src/auth.ts",
+      "@@ -12,2 +12,3 @@ export function verifyToken()",
+      "+  return true;",
+    ].join("\n");
+    const diffRes = await engine.compactAuto(diff, { mode: "diff" });
+    assert.equal(diffRes.mode, "semantic_diff");
+    assert.equal(diffRes.output.includes("collapsed generated/lockfile 'pnpm-lock.yaml'"), true);
+    assert.equal(diffRes.output.includes("export function verifyToken()"), true);
+
+    const tscErrors = [
+      "src/a.ts(10,5): error TS2339: Property 'tenantId' does not exist on type 'AuthCtx'.",
+      "src/b.ts(22,9): error TS2339: Property 'tenantId' does not exist on type 'AuthCtx'.",
+      "src/c.ts(4,1): error TS2339: Property 'tenantId' does not exist on type 'AuthCtx'.",
+      "src/d.ts(9,3): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.",
+    ].join("\n");
+    const diagRes = await engine.compactAuto(tscErrors, { mode: "diagnostics" });
+    assert.equal(diagRes.mode, "diagnostics_group");
+    assert.equal(diagRes.output.includes("grouped 4 errors into 2 root-cause clusters"), true);
+    assert.equal(diagRes.output.includes("root='tenantId' (x3 across 3 files)"), true);
+  });
+
+  it("strips JPEG EXIF metadata and deduplicates identical screenshots via SHA-256", () => {
+    const jpegWithExif = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe1, 0x00, 0x08, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0xff, 0xd9,
+    ]);
+    const jpegClean = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+    const seenMap = new Map<string, number>();
+    const aligned = alignPromptPayload(
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: "image/jpeg",
+                  data: jpegWithExif.toString("base64"),
+                },
+              },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:image/jpeg;base64,${jpegClean.toString("base64")}`,
+                },
+              },
+            ],
+          },
+        ],
+      },
+      { seenImageHashes: seenMap },
+    );
+
+    assert.equal(aligned.stats.images_scanned, 2);
+    assert.equal(aligned.stats.exif_bytes_stripped, 10);
+    assert.equal(aligned.stats.images_deduped, 1);
+    assert.equal(JSON.stringify(aligned.body).includes("duplicate screenshot sha256:"), true);
+  });
 });

@@ -7,6 +7,7 @@ import { redactSecrets } from "../security/redact.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
 import type { SavingsEvent } from "../types.js";
+import { type VisionGuardCounters, guardVisionContentPart } from "./vision-guard.js";
 
 export interface PrefixAlignStats {
   raw_tokens: number;
@@ -17,6 +18,10 @@ export interface PrefixAlignStats {
   breakpoints_injected: number;
   tools_sorted: number;
   folded_blocks: number;
+  images_scanned: number;
+  images_deduped: number;
+  exif_bytes_stripped: number;
+  oversized_images: number;
   system_hash: string;
   tools_hash: string;
 }
@@ -124,15 +129,26 @@ export function extractUsageFromPayload(
  */
 export function alignPromptPayload(
   inputBody: Record<string, unknown>,
-  options: { prefixAlignment?: boolean; redactSecrets?: boolean } = {},
+  options: {
+    prefixAlignment?: boolean;
+    redactSecrets?: boolean;
+    seenImageHashes?: Map<string, number>;
+  } = {},
 ): AlignedPayloadResult {
   const prefixAlignment = options.prefixAlignment ?? true;
   const enableRedact = options.redactSecrets ?? true;
+  const seenImageHashes = options.seenImageHashes ?? new Map<string, number>();
   const rawSerialized = JSON.stringify(inputBody);
   const rawTokens = estimateTokens(rawSerialized);
 
   const cloned = structuredClone(inputBody);
   const counters = { redactions: 0, types: new Set<string>(), folded: 0 };
+  const visionCounters: VisionGuardCounters = {
+    images_scanned: 0,
+    images_deduped: 0,
+    exif_bytes_stripped: 0,
+    oversized_images: 0,
+  };
   let breakpointsInjected = 0;
   let toolsSorted = 0;
 
@@ -188,7 +204,7 @@ export function alignPromptPayload(
   }
 
   if (Array.isArray(cloned.messages)) {
-    cloned.messages = cloned.messages.map((msg) => {
+    cloned.messages = cloned.messages.map((msg, msgIdx) => {
       if (!msg || typeof msg !== "object") return msg;
       const msgRec = msg as Record<string, unknown>;
       const isToolRole = msgRec.role === "tool";
@@ -203,25 +219,27 @@ export function alignPromptPayload(
       } else if (Array.isArray(msgRec.content)) {
         msgRec.content = msgRec.content.map((part) => {
           if (!part || typeof part !== "object") return part;
-          const partRec = part as Record<string, unknown>;
-          const isToolResult = partRec.type === "tool_result";
-          if (typeof partRec.content === "string") {
-            partRec.content = processTextWithSecurity(
-              partRec.content,
+          const guarded = guardVisionContentPart(
+            part as Record<string, unknown>,
+            msgIdx,
+            seenImageHashes,
+            visionCounters,
+          );
+          const isToolResult = guarded.type === "tool_result";
+          if (typeof guarded.content === "string") {
+            guarded.content = processTextWithSecurity(
+              guarded.content,
               enableRedact,
               isToolResult,
               counters,
             );
           }
-          if (typeof partRec.text === "string") {
-            partRec.text = processTextWithSecurity(
-              partRec.text,
-              enableRedact,
-              isToolResult,
-              counters,
-            );
+          if (typeof guarded.text === "string" && guarded.type !== "image" && !isToolResult) {
+            guarded.text = processTextWithSecurity(guarded.text, enableRedact, false, counters);
+          } else if (typeof guarded.text === "string" && isToolResult) {
+            guarded.text = processTextWithSecurity(guarded.text, enableRedact, true, counters);
           }
-          return partRec;
+          return guarded;
         });
       }
       return msgRec;
@@ -243,6 +261,10 @@ export function alignPromptPayload(
       breakpoints_injected: breakpointsInjected,
       tools_sorted: toolsSorted,
       folded_blocks: counters.folded,
+      images_scanned: visionCounters.images_scanned,
+      images_deduped: visionCounters.images_deduped,
+      exif_bytes_stripped: visionCounters.exif_bytes_stripped,
+      oversized_images: visionCounters.oversized_images,
       system_hash: sha256Short(cloned.system),
       tools_hash: sha256Short(cloned.tools),
     },
@@ -479,6 +501,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
 
   const sseSubscribers = new Set<http.ServerResponse>();
   const sessionPrefixes = new Map<string, PrefixFingerprint>();
+  const sessionImageHashes = new Map<string, Map<string, number>>();
 
   const broadcastTurn = (event: SavingsEvent): void => {
     if (sseSubscribers.size === 0) return;
@@ -562,9 +585,15 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     if (req.method === "POST" && rawBody.trim().startsWith("{")) {
       try {
         const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        let imgMap = sessionImageHashes.get(sessionId);
+        if (!imgMap) {
+          imgMap = new Map<string, number>();
+          sessionImageHashes.set(sessionId, imgMap);
+        }
         const aligned = alignPromptPayload(parsed, {
           prefixAlignment: engine.policy.prefix_alignment,
           redactSecrets: engine.policy.redact_secrets,
+          seenImageHashes: imgMap,
         });
         outboundBody = JSON.stringify(aligned.body);
         alignStats = aligned.stats;

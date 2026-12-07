@@ -27,7 +27,7 @@ export interface ReadFileOptions {
 
 export interface CompactOptions {
   maxTokens?: number;
-  mode?: "auto" | "log" | "json" | "code";
+  mode?: "auto" | "log" | "json" | "code" | "diff" | "diagnostics";
   filenameHint?: string;
   userId?: string;
   sessionId?: string;
