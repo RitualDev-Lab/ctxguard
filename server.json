@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.RitualDev-Lab/ctxguard",
+  "title": "ctxguard — Enterprise Context Optimization & Security MCP Proxy",
+  "description": "Cut coding-agent token bloat 70%+ with AST skeletons, log dedup, secret redaction & cache alignment.",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/RitualDev-Lab/ctxguard",
+  "repository": {
+    "url": "https://github.com/RitualDev-Lab/ctxguard",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@ritualdev-lab/ctxguard",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "description": "Start ctxguard stdio MCP server"
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

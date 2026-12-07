@@ -65,15 +65,26 @@ helm install ctxguard ./deploy/helm/ctxguard
 ```
 Use **`RitualDev-Lab/ctxguard@v0.1.0`** ([action.yml](action.yml)) in GitHub Actions workflows to compact noisy CI logs and gate PRs introducing oversized blobs or `ctxguard.toml` policy violations.
 
-### 4. Generate Hooks, Sandbox Policy (`ctxguard.toml`) & `SKILL.md`
+### 4. Zero-Config Multi-IDE Fleet Onboarding (`ctxguard init`)
 ```bash
-# Writes .claude/settings.json hooks, .mcp.json, repo-aware SKILL.md, and ctxguard.toml
+# Auto-discovers, wires, and verifies installed AI coding clients in one pass:
+# Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, Antigravity
 npx @ritualdev-lab/ctxguard init --policy
+
+# Wire all 8 clients regardless of prior config detection, or preview first with --dry-run
+npx @ritualdev-lab/ctxguard init --all --dry-run
 
 # Verify & ship cryptographic HMAC-SHA256 audit chain + tune policy rules
 npx @ritualdev-lab/ctxguard audit verify
 npx @ritualdev-lab/ctxguard policy optimize
 ```
+
+### 4b. Multi-Registry Installation & Distribution
+- **npm**: `npx @ritualdev-lab/ctxguard` (plus native platform packages `@ritualdev-lab/ctxguard-{linux-x64,win32-x64,darwin-arm64}`)
+- **PyPI**: `pip install ctxguard`
+- **Homebrew**: `brew install ritualdev-lab/tap/ctxguard`
+- **VS Code Marketplace / Open VSX**: `vscode-ctxguard`
+- **Official MCP Registry**: `io.github.RitualDev-Lab/ctxguard` ([server.json](server.json))
 
 ### 5. Benchmark Savings, Check Health & Inspect Live Telemetry
 ```bash

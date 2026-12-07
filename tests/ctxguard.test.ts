@@ -12,6 +12,8 @@ import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
 import { runDoctor } from "../src/doctor/checks.js";
 import { createHandoffCapsule, verifyHandoffCapsule } from "../src/handoff/capsule.js";
 import {
+  SUPPORTED_FLEET_CLIENTS,
+  discoverAndWireFleet,
   installIntegrations,
   processClaudeHook,
   shouldWrapBashCommand,
@@ -1007,5 +1009,132 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     } finally {
       fs.rmSync(gateDir, { recursive: true, force: true });
     }
+  });
+
+  it("auto-discovers, wires, and verifies all 8 AI coding clients idempotently via ctxguard init", () => {
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-fleet-ws-"));
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-fleet-home-"));
+    try {
+      // Seed client directories & pre-existing user servers to verify non-destructive merging
+      fs.mkdirSync(path.join(wsDir, ".cursor"), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsDir, ".cursor", "mcp.json"),
+        JSON.stringify({ mcpServers: { existingCursor: { command: "echo" } } }, null, 2),
+        "utf-8",
+      );
+      fs.mkdirSync(path.join(homeDir, ".codeium", "windsurf"), { recursive: true });
+      fs.mkdirSync(path.join(wsDir, ".roo"), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsDir, "opencode.json"),
+        JSON.stringify({ mcp: { existingOpenCode: { type: "local", command: ["echo"] } } }),
+        "utf-8",
+      );
+      fs.mkdirSync(path.join(wsDir, ".vscode"), { recursive: true });
+      fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+      fs.writeFileSync(
+        path.join(homeDir, ".codex", "config.toml"),
+        'model = "gpt-5-codex"\n',
+        "utf-8",
+      );
+      fs.mkdirSync(path.join(homeDir, ".gemini", "antigravity"), { recursive: true });
+
+      const dry = discoverAndWireFleet(wsDir, { homeDir, dryRun: true });
+      assert.equal(dry.dry_run, true);
+      assert.equal(dry.summary.total_supported, SUPPORTED_FLEET_CLIENTS.length);
+      assert.equal(dry.summary.discovered, 8);
+      assert.equal(dry.summary.wired, 0);
+
+      const first = discoverAndWireFleet(wsDir, { homeDir, policy: true, skill: true });
+      assert.equal(first.summary.discovered, 8);
+      assert.equal(first.summary.wired, 8);
+      assert.equal(first.summary.verified, 8);
+
+      const cursorCfg = JSON.parse(
+        fs.readFileSync(path.join(wsDir, ".cursor", "mcp.json"), "utf-8"),
+      );
+      assert.ok(cursorCfg.mcpServers.existingCursor);
+      assert.ok(cursorCfg.mcpServers.ctxguard);
+
+      const windsurfCfg = JSON.parse(
+        fs.readFileSync(path.join(homeDir, ".codeium", "windsurf", "mcp_config.json"), "utf-8"),
+      );
+      assert.ok(windsurfCfg.mcpServers.ctxguard);
+
+      const rooCfg = JSON.parse(fs.readFileSync(path.join(wsDir, ".roo", "mcp.json"), "utf-8"));
+      assert.ok(rooCfg.mcpServers.ctxguard);
+
+      const openCodeCfg = JSON.parse(fs.readFileSync(path.join(wsDir, "opencode.json"), "utf-8"));
+      assert.ok(openCodeCfg.mcp.existingOpenCode);
+      assert.ok(openCodeCfg.mcp.ctxguard);
+
+      const copilotCfg = JSON.parse(
+        fs.readFileSync(path.join(wsDir, ".vscode", "mcp.json"), "utf-8"),
+      );
+      assert.equal(copilotCfg.servers.ctxguard.type, "stdio");
+
+      const codexToml = fs.readFileSync(path.join(homeDir, ".codex", "config.toml"), "utf-8");
+      assert.equal(codexToml.includes('model = "gpt-5-codex"'), true);
+      assert.equal(codexToml.includes("[mcp_servers.ctxguard]"), true);
+
+      const agyCfg = JSON.parse(
+        fs.readFileSync(path.join(homeDir, ".gemini", "antigravity", "mcp_config.json"), "utf-8"),
+      );
+      assert.ok(agyCfg.mcpServers.ctxguard);
+
+      // Second run must be idempotent without duplicating Codex TOML tables
+      const second = discoverAndWireFleet(wsDir, { homeDir });
+      assert.equal(second.summary.verified, 8);
+      assert.equal(
+        second.clients.every((c) => c.status === "already-configured"),
+        true,
+      );
+      const codexSecond = fs.readFileSync(path.join(homeDir, ".codex", "config.toml"), "utf-8");
+      assert.equal(codexSecond.match(/\[mcp_servers\.ctxguard\]/g)?.length, 1);
+    } finally {
+      fs.rmSync(wsDir, { recursive: true, force: true });
+      fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates Official MCP server.json, Homebrew tap formula, platform packages, and registry workflows", async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve("package.json"), "utf-8"));
+    const srv = JSON.parse(fs.readFileSync(path.resolve("server.json"), "utf-8"));
+    assert.equal(srv.name, pkg.mcpName);
+    assert.equal(srv.version, pkg.version);
+    assert.equal(srv.packages[0].identifier, pkg.name);
+    assert.equal(srv.packages[0].transport.type, "stdio");
+
+    const formula = fs.readFileSync(path.resolve("packaging/homebrew/ctxguard.rb"), "utf-8");
+    assert.equal(formula.includes("class Ctxguard < Formula"), true);
+    assert.equal(formula.includes("ctxguard-core"), true);
+    assert.equal(formula.includes("ctxguard-proxy"), true);
+
+    // Dynamically import ESM formula helper
+    const mod = (await import("../scripts/generate-homebrew-formula.mjs")) as {
+      renderHomebrewFormula: (opts: {
+        version: string;
+        macosArm64Sha256: string;
+        linuxX64Sha256: string;
+      }) => string;
+    };
+    const rendered = mod.renderHomebrewFormula({
+      version: "v0.2.0",
+      macosArm64Sha256: "abc123",
+      linuxX64Sha256: "def456",
+    });
+    assert.equal(rendered.includes('version "0.2.0"'), true);
+    assert.equal(rendered.includes('sha256 "abc123"'), true);
+    assert.equal(rendered.includes('sha256 "def456"'), true);
+
+    for (const dir of ["ctxguard-linux-x64", "ctxguard-win32-x64", "ctxguard-darwin-arm64"]) {
+      const pJson = JSON.parse(
+        fs.readFileSync(path.resolve("packages", dir, "package.json"), "utf-8"),
+      );
+      assert.equal(pJson.publishConfig.access, "public");
+    }
+
+    assert.equal(fs.existsSync(".github/workflows/publish-npm.yml"), true);
+    assert.equal(fs.existsSync(".github/workflows/publish-pypi.yml"), true);
+    assert.equal(fs.existsSync(".github/workflows/publish-registries.yml"), true);
   });
 });

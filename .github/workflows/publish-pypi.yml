@@ -26,22 +26,30 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build
 
-      - name: Check PyPI Credentials
+      - name: Check PyPI Auth Mode
         id: check
         env:
           PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
         run: |
           if [ -n "${PYPI_API_TOKEN}" ]; then
-            echo "has_token=true" >> "$GITHUB_OUTPUT"
+            echo "mode=token" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            echo "mode=trusted" >> "$GITHUB_OUTPUT"
           else
-            echo "PYPI_API_TOKEN not configured; relying on Trusted Publishing or manual skip."
-            echo "has_token=false" >> "$GITHUB_OUTPUT"
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish ctxguard to PyPI
-        if: steps.check.outputs.has_token == 'true'
+      - name: Publish ctxguard to PyPI (API Token)
+        if: steps.check.outputs.mode == 'token'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: sdks/python/dist
           password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+      - name: Publish ctxguard to PyPI (OIDC Trusted Publishing)
+        if: steps.check.outputs.mode == 'trusted'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: sdks/python/dist
           skip-existing: true

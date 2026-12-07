@@ -6,6 +6,7 @@ export * from "./core/ts-fallback.js";
 export * from "./doctor/checks.js";
 export * from "./handoff/capsule.js";
 export * from "./hooks/claude.js";
+export * from "./integrations/fleet.js";
 export * from "./index/semantic-index.js";
 export * from "./mcp/router.js";
 export * from "./mcp/server.js";
