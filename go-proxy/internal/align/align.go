@@ -41,6 +41,30 @@ type PayloadStats struct {
 	BreakpointsInjected int      `json:"breakpoints_injected"`
 	ToolsSorted         int      `json:"tools_sorted"`
 	FoldedBlocks        int      `json:"folded_blocks"`
+	SystemHash          string   `json:"system_hash"`
+	ToolsHash           string   `json:"tools_hash"`
+}
+
+// ProviderUsage captures exact upstream Anthropic/OpenAI cache & token counters.
+type ProviderUsage struct {
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+}
+
+// TurnEvent represents a live SSE waterfall event emitted per request.
+type TurnEvent struct {
+	Timestamp           string `json:"timestamp"`
+	UserID              string `json:"user_id"`
+	SessionID           string `json:"session_id"`
+	Command             string `json:"command"`
+	RawTokens           int    `json:"raw_tokens"`
+	KeptTokens          int    `json:"kept_tokens"`
+	SavedTokens         int    `json:"saved_tokens"`
+	CacheReadTokens     int64  `json:"provider_cache_read_tokens"`
+	CacheCreationTokens int64  `json:"provider_cache_creation_tokens"`
+	CacheMissReason     string `json:"cache_miss_reason,omitempty"`
 }
 
 // EstimateTokens estimates token counts deterministically (~3.8 chars/token).
@@ -77,6 +101,12 @@ func RedactSecrets(input string) (string, int, []string) {
 	}
 	sort.Strings(types)
 	return out, total, types
+}
+
+func sha256ShortJSON(v any) string {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }
 
 func foldOversizedText(s string) (string, bool) {
@@ -220,6 +250,9 @@ func AlignAndRedactPayload(body []byte, prefixAlign bool, redact bool) ([]byte, 
 		}
 	}
 
+	stats.SystemHash = sha256ShortJSON(doc["system"])
+	stats.ToolsHash = sha256ShortJSON(doc["tools"])
+
 	alignedBytes, err := json.Marshal(doc)
 	if err != nil {
 		return body, stats, err
@@ -236,17 +269,81 @@ func AlignAndRedactPayload(body []byte, prefixAlign bool, redact bool) ([]byte, 
 	return alignedBytes, stats, nil
 }
 
-// UserBreakdown aggregates savings and USD metrics per user.
-type UserBreakdown struct {
-	UserID            string  `json:"user_id"`
-	Events            int64   `json:"events"`
-	RawTokens         int64   `json:"raw_tokens"`
-	KeptTokens        int64   `json:"kept_tokens"`
-	SavedTokens       int64   `json:"saved_tokens"`
-	EstimatedUSDSaved float64 `json:"estimated_usd_saved"`
+// ExtractUsageFromJSONChunk extracts Anthropic or OpenAI usage counters from an SSE or JSON payload.
+func ExtractUsageFromJSONChunk(raw []byte, usage *ProviderUsage) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return
+	}
+	var candidates []map[string]any
+	if msg, ok := obj["message"].(map[string]any); ok {
+		if u, ok := msg["usage"].(map[string]any); ok {
+			candidates = append(candidates, u)
+		}
+	}
+	if u, ok := obj["usage"].(map[string]any); ok {
+		candidates = append(candidates, u)
+	}
+	for _, u := range candidates {
+		if v, ok := asInt64(u["input_tokens"]); ok {
+			usage.InputTokens = v
+		}
+		if v, ok := asInt64(u["output_tokens"]); ok {
+			usage.OutputTokens = v
+		}
+		if v, ok := asInt64(u["cache_read_input_tokens"]); ok {
+			usage.CacheReadTokens = v
+		}
+		if v, ok := asInt64(u["cache_creation_input_tokens"]); ok {
+			usage.CacheCreationTokens = v
+		}
+		if v, ok := asInt64(u["prompt_tokens"]); ok {
+			usage.InputTokens = v
+		}
+		if v, ok := asInt64(u["completion_tokens"]); ok {
+			usage.OutputTokens = v
+		}
+		if details, ok := u["prompt_tokens_details"].(map[string]any); ok {
+			if v, ok := asInt64(details["cached_tokens"]); ok {
+				usage.CacheReadTokens = v
+			}
+		}
+	}
 }
 
-// MetricsRegistry tracks multi-user OpenTelemetry/Prometheus proxy counters safely.
+func asInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return int64(x), true
+	case int64:
+		return x, true
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+type prefixState struct {
+	systemHash string
+	toolsHash  string
+	turns      int64
+}
+
+// UserBreakdown aggregates savings, provider cache-read tokens, and USD metrics per user.
+type UserBreakdown struct {
+	UserID              string  `json:"user_id"`
+	Events              int64   `json:"events"`
+	RawTokens           int64   `json:"raw_tokens"`
+	KeptTokens          int64   `json:"kept_tokens"`
+	SavedTokens         int64   `json:"saved_tokens"`
+	CacheReadTokens     int64   `json:"provider_cache_read_tokens"`
+	CacheCreationTokens int64   `json:"provider_cache_creation_tokens"`
+	EstimatedUSDSaved   float64 `json:"estimated_usd_saved"`
+}
+
+// MetricsRegistry tracks multi-user OpenTelemetry/Prometheus proxy counters & prefix fingerprints safely.
 type MetricsRegistry struct {
 	mu               sync.Mutex
 	pricePerMillion  float64
@@ -256,7 +353,12 @@ type MetricsRegistry struct {
 	totalSaved       int64
 	totalRedactions  int64
 	totalBreakpoints int64
+	totalCacheRead   int64
+	totalCacheCreate int64
+	totalProvInput   int64
+	totalProvOutput  int64
 	byUser           map[string]*UserBreakdown
+	sessionPrefixes  map[string]*prefixState
 	lastHMAC         string
 	auditSeq         int64
 }
@@ -268,16 +370,45 @@ func NewMetricsRegistry(pricePerMillionUSD float64) *MetricsRegistry {
 	return &MetricsRegistry{
 		pricePerMillion: pricePerMillionUSD,
 		byUser:          map[string]*UserBreakdown{},
+		sessionPrefixes: map[string]*prefixState{},
 		lastHMAC:        strings.Repeat("0", 64),
 	}
 }
 
-func (r *MetricsRegistry) Record(userID string, s PayloadStats, secret string) string {
+func (r *MetricsRegistry) Record(userID, sessionID, command string, s PayloadStats, usage ProviderUsage, secret string) (string, TurnEvent) {
 	if userID == "" {
 		userID = "proxy-client"
 	}
+	if sessionID == "" {
+		sessionID = userID
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	missReason := ""
+	prev, hasPrev := r.sessionPrefixes[sessionID]
+	if usage.CacheReadTokens == 0 {
+		if !hasPrev || prev.turns == 0 {
+			if usage.CacheCreationTokens > 0 {
+				missReason = "first_turn_warmup"
+			}
+		} else if prev.systemHash != s.SystemHash {
+			missReason = "system_prompt_mutated"
+		} else if prev.toolsHash != s.ToolsHash {
+			missReason = "tools_schema_mutated"
+		} else if usage.InputTokens > 0 || usage.CacheCreationTokens > 0 {
+			missReason = "upstream_cache_miss"
+		}
+	}
+	turns := int64(1)
+	if hasPrev {
+		turns = prev.turns + 1
+	}
+	r.sessionPrefixes[sessionID] = &prefixState{
+		systemHash: s.SystemHash,
+		toolsHash:  s.ToolsHash,
+		turns:      turns,
+	}
 
 	r.totalEvents++
 	r.totalRaw += int64(s.RawTokens)
@@ -285,6 +416,10 @@ func (r *MetricsRegistry) Record(userID string, s PayloadStats, secret string) s
 	r.totalSaved += int64(s.SavedTokens)
 	r.totalRedactions += int64(s.RedactionsCount)
 	r.totalBreakpoints += int64(s.BreakpointsInjected)
+	r.totalCacheRead += usage.CacheReadTokens
+	r.totalCacheCreate += usage.CacheCreationTokens
+	r.totalProvInput += usage.InputTokens
+	r.totalProvOutput += usage.OutputTokens
 
 	u, ok := r.byUser[userID]
 	if !ok {
@@ -295,13 +430,29 @@ func (r *MetricsRegistry) Record(userID string, s PayloadStats, secret string) s
 	u.RawTokens += int64(s.RawTokens)
 	u.KeptTokens += int64(s.KeptTokens)
 	u.SavedTokens += int64(s.SavedTokens)
+	u.CacheReadTokens += usage.CacheReadTokens
+	u.CacheCreationTokens += usage.CacheCreationTokens
 	u.EstimatedUSDSaved += (float64(s.SavedTokens) / 1_000_000.0) * r.pricePerMillion
 
 	r.auditSeq++
+	now := time.Now().UTC().Format(time.RFC3339)
 	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "%d|%s|%s|%d|%d|%s", r.auditSeq, time.Now().UTC().Format(time.RFC3339), userID, s.RawTokens, s.KeptTokens, r.lastHMAC)
+	fmt.Fprintf(mac, "%d|%s|%s|%d|%d|%s", r.auditSeq, now, userID, s.RawTokens, s.KeptTokens, r.lastHMAC)
 	r.lastHMAC = hex.EncodeToString(mac.Sum(nil))
-	return r.lastHMAC
+
+	ev := TurnEvent{
+		Timestamp:           now,
+		UserID:              userID,
+		SessionID:           sessionID,
+		Command:             command,
+		RawTokens:           s.RawTokens,
+		KeptTokens:          s.KeptTokens,
+		SavedTokens:         s.SavedTokens,
+		CacheReadTokens:     usage.CacheReadTokens,
+		CacheCreationTokens: usage.CacheCreationTokens,
+		CacheMissReason:     missReason,
+	}
+	return r.lastHMAC, ev
 }
 
 func (r *MetricsRegistry) PrometheusText() string {
@@ -316,6 +467,10 @@ func (r *MetricsRegistry) PrometheusText() string {
 	fmt.Fprintf(&b, "ctxguard_proxy_tokens_saved_total %d\n", r.totalSaved)
 	b.WriteString("# TYPE ctxguard_proxy_redactions_total counter\n")
 	fmt.Fprintf(&b, "ctxguard_proxy_redactions_total %d\n", r.totalRedactions)
+	b.WriteString("# TYPE ctxguard_provider_cache_read_tokens_total counter\n")
+	fmt.Fprintf(&b, "ctxguard_provider_cache_read_tokens_total %d\n", r.totalCacheRead)
+	b.WriteString("# TYPE ctxguard_provider_cache_creation_tokens_total counter\n")
+	fmt.Fprintf(&b, "ctxguard_provider_cache_creation_tokens_total %d\n", r.totalCacheCreate)
 	b.WriteString("# TYPE ctxguard_proxy_estimated_usd_saved_total counter\n")
 	fmt.Fprintf(&b, "ctxguard_proxy_estimated_usd_saved_total %.6f\n", totalUSD)
 
@@ -342,15 +497,25 @@ func (r *MetricsRegistry) Snapshot() map[string]any {
 	sort.Slice(users, func(i, j int) bool {
 		return users[i].SavedTokens > users[j].SavedTokens
 	})
+	promptTotal := r.totalCacheRead + r.totalCacheCreate + r.totalProvInput
+	hitPct := 0.0
+	if promptTotal > 0 {
+		hitPct = math.Round((float64(r.totalCacheRead)/float64(promptTotal))*1000) / 10
+	}
 	return map[string]any{
-		"total_events":        r.totalEvents,
-		"total_raw_tokens":    r.totalRaw,
-		"total_kept_tokens":   r.totalKept,
-		"total_saved_tokens":  r.totalSaved,
-		"total_redactions":    r.totalRedactions,
-		"total_breakpoints":   r.totalBreakpoints,
-		"estimated_usd_saved": (float64(r.totalSaved) / 1_000_000.0) * r.pricePerMillion,
-		"audit_chain_seq":     r.auditSeq,
-		"by_user":             users,
+		"total_events":                   r.totalEvents,
+		"total_raw_tokens":               r.totalRaw,
+		"total_kept_tokens":              r.totalKept,
+		"total_saved_tokens":             r.totalSaved,
+		"total_redactions":               r.totalRedactions,
+		"total_breakpoints":              r.totalBreakpoints,
+		"provider_cache_read_tokens":     r.totalCacheRead,
+		"provider_cache_creation_tokens": r.totalCacheCreate,
+		"provider_input_tokens":          r.totalProvInput,
+		"provider_output_tokens":         r.totalProvOutput,
+		"cache_hit_ratio_pct":            hitPct,
+		"estimated_usd_saved":            (float64(r.totalSaved) / 1_000_000.0) * r.pricePerMillion,
+		"audit_chain_seq":                r.auditSeq,
+		"by_user":                        users,
 	}
 }

@@ -313,10 +313,51 @@ interface CacheEntry {
   lines: string[];
 }
 
+/**
+ * Phase 4 Adaptive Token Budgeting by turn depth.
+ * Keeps earlier prefix turns immutable while tightening caps on deeper turns.
+ */
+export function adaptiveTokenBudget(turn: number, explicitCap?: number): number {
+  let tierCap = 800;
+  if (turn <= 5) tierCap = 4000;
+  else if (turn <= 15) tierCap = 2000;
+  else if (turn <= 25) tierCap = 1200;
+  return explicitCap !== undefined ? Math.min(explicitCap, tierCap) : tierCap;
+}
+
 export class FallbackEngine {
   private readonly diffCache = new Map<string, CacheEntry>();
+  private readonly sessionTurns = new Map<string, number>();
+
+  private resolveTurnBudget(
+    sessionId: string,
+    explicitCap?: number,
+    explicitTurn?: number,
+    adaptive = false,
+  ): { effectiveCap?: number; resolvedTurn?: number } {
+    if (!adaptive && explicitTurn === undefined) {
+      return { effectiveCap: explicitCap };
+    }
+    let turn = explicitTurn;
+    if (turn === undefined) {
+      turn = (this.sessionTurns.get(sessionId) ?? 0) + 1;
+      this.sessionTurns.set(sessionId, turn);
+    }
+    return {
+      effectiveCap: adaptiveTokenBudget(turn, explicitCap),
+      resolvedTurn: turn,
+    };
+  }
 
   readFile(filePath: string, content: string, options: ReadFileOptions = {}): OptimizeResult {
+    const session = options.sessionId ?? "default";
+    const { effectiveCap, resolvedTurn } = this.resolveTurnBudget(
+      session,
+      options.maxTokens,
+      options.turn,
+      Boolean(options.adaptiveBudget),
+    );
+
     const redaction =
       options.redactSecrets === false
         ? { text: content, redactions_count: 0, redacted_types: [] }
@@ -334,13 +375,10 @@ export class FallbackEngine {
               .map((l, idx) => `${String(start + idx).padStart(4, " ")} | ${l}`)
               .join("\n")
           : "";
-      const finalText = options.maxTokens
-        ? enforceTokenBudget(sliced, options.maxTokens).text
-        : sliced;
-      return buildResult(content, finalText, "span", false, redaction);
+      const finalText = effectiveCap ? enforceTokenBudget(sliced, effectiveCap).text : sliced;
+      return buildResult(content, finalText, "span", false, redaction, resolvedTurn, effectiveCap);
     }
 
-    const session = options.sessionId ?? "default";
     const key = `${session}::${path.resolve(filePath)}`;
     const sha256 = crypto.createHash("sha256").update(safeContent).digest("hex");
     const prev = this.diffCache.get(key);
@@ -348,17 +386,31 @@ export class FallbackEngine {
     if (prev) {
       if (prev.sha256 === sha256) {
         const stub = `[ctxguard: \`${filePath}\` unchanged since turn ${prev.turn} (sha256: ${sha256.slice(0, 12)}, ${lines.length} lines) — reuse version already in context]`;
-        return buildResult(content, stub, "diff_unchanged", true, redaction);
+        return buildResult(
+          content,
+          stub,
+          "diff_unchanged",
+          true,
+          redaction,
+          resolvedTurn,
+          effectiveCap,
+        );
       }
 
       if (!options.full) {
         const newTurn = prev.turn + 1;
         const delta = computeLineDelta(filePath, prev.lines, lines);
         this.diffCache.set(key, { sha256, turn: newTurn, lines });
-        const finalText = options.maxTokens
-          ? enforceTokenBudget(delta, options.maxTokens).text
-          : delta;
-        return buildResult(content, finalText, "diff_delta", true, redaction);
+        const finalText = effectiveCap ? enforceTokenBudget(delta, effectiveCap).text : delta;
+        return buildResult(
+          content,
+          finalText,
+          "diff_delta",
+          true,
+          redaction,
+          resolvedTurn,
+          effectiveCap,
+        );
       }
     } else {
       this.diffCache.set(key, { sha256, turn: 1, lines });
@@ -378,19 +430,49 @@ export class FallbackEngine {
       }
     }
 
-    if (options.maxTokens) {
-      transformed = enforceTokenBudget(transformed, options.maxTokens).text;
+    if (effectiveCap) {
+      transformed = enforceTokenBudget(transformed, effectiveCap).text;
     }
 
-    return buildResult(content, transformed, mode, false, redaction);
+    return buildResult(content, transformed, mode, false, redaction, resolvedTurn, effectiveCap);
   }
 
-  compactLog(raw: string, maxTokens?: number): OptimizeResult {
-    return compactLogText(raw, maxTokens);
+  compactLog(
+    raw: string,
+    maxTokens?: number,
+    options?: { sessionId?: string; turn?: number; adaptiveBudget?: boolean },
+  ): OptimizeResult {
+    const { effectiveCap, resolvedTurn } = this.resolveTurnBudget(
+      options?.sessionId ?? "default",
+      maxTokens,
+      options?.turn,
+      Boolean(options?.adaptiveBudget),
+    );
+    const res = compactLogText(raw, effectiveCap);
+    return {
+      ...res,
+      turn: resolvedTurn,
+      applied_budget: effectiveCap,
+    };
   }
 
-  foldJson(raw: string, maxTokens?: number): OptimizeResult {
-    return foldJsonText(raw, maxTokens);
+  foldJson(
+    raw: string,
+    maxTokens?: number,
+    options?: { sessionId?: string; turn?: number; adaptiveBudget?: boolean },
+  ): OptimizeResult {
+    const { effectiveCap, resolvedTurn } = this.resolveTurnBudget(
+      options?.sessionId ?? "default",
+      maxTokens,
+      options?.turn,
+      Boolean(options?.adaptiveBudget),
+    );
+    const res = foldJsonText(raw, effectiveCap);
+    return {
+      ...res,
+      turn: resolvedTurn,
+      applied_budget: effectiveCap,
+    };
   }
 }
 
@@ -434,6 +516,8 @@ function buildResult(
   mode: string,
   cacheHit: boolean,
   redaction?: RedactionReport,
+  turn?: number,
+  appliedBudget?: number,
 ): OptimizeResult {
   const rawTokens = estimateTokens(raw);
   const keptTokens = estimateTokens(optimized);
@@ -449,6 +533,8 @@ function buildResult(
     cache_hit: cacheHit,
     redactions_count: redaction?.redactions_count ?? 0,
     redacted_types: redaction?.redacted_types ?? [],
+    ...(turn !== undefined ? { turn } : {}),
+    ...(appliedBudget !== undefined ? { applied_budget: appliedBudget } : {}),
     backend: "ts-fallback",
   };
 }

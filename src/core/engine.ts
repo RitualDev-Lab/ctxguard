@@ -1,10 +1,12 @@
 import { type ChildProcessByStdio, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { HmacAuditLedger } from "../security/audit.js";
+import { SessionCircuitBreaker } from "../security/circuit-breaker.js";
 import {
   type CtxGuardPolicy,
   type PolicyDecision,
@@ -22,24 +24,70 @@ interface PendingCall {
   timer: NodeJS.Timeout;
 }
 
+const require = createRequire(import.meta.url);
+
+export function platformPackageName(
+  platform = process.platform,
+  arch = process.arch,
+): string | null {
+  const key = `${platform}-${arch}`;
+  if (key === "win32-x64") return "@ritualdev-lab/ctxguard-win32-x64";
+  if (key === "linux-x64") return "@ritualdev-lab/ctxguard-linux-x64";
+  if (key === "darwin-arm64") return "@ritualdev-lab/ctxguard-darwin-arm64";
+  if (key === "darwin-x64") return "@ritualdev-lab/ctxguard-darwin-x64";
+  return null;
+}
+
 /**
- * Resolves the compiled `ctxguard-core` Rust binary when present.
+ * Resolves a prebuilt native binary (`ctxguard-core` or `ctxguard-proxy`) from env overrides,
+ * local builds, optional npm platform packages, or ~/.ctxguard/bin.
  */
-export function findRustCoreBinary(cwd = process.cwd()): string | null {
-  const exe = process.platform === "win32" ? "ctxguard-core.exe" : "ctxguard-core";
-  const envBin = process.env.CTXGUARD_CORE_BIN;
+export function findNativeBinary(
+  baseName: "ctxguard-core" | "ctxguard-proxy",
+  cwd = process.cwd(),
+): string | null {
+  const exe = process.platform === "win32" ? `${baseName}.exe` : baseName;
+  const envVar = baseName === "ctxguard-core" ? "CTXGUARD_CORE_BIN" : "CTXGUARD_PROXY_BIN";
+  const envBin = process.env[envVar];
   if (envBin && fs.existsSync(envBin)) return envBin;
 
   const candidates = [
     path.join(cwd, "target", "release", exe),
     path.join(cwd, "target", "debug", exe),
+    path.join(cwd, "go-proxy", exe),
     path.join(os.homedir(), ".ctxguard", "bin", exe),
   ];
+
+  const pkgName = platformPackageName();
+  if (pkgName) {
+    candidates.push(path.join(cwd, "packages", pkgName.replace("@ritualdev-lab/", ""), "bin", exe));
+    candidates.push(path.join(cwd, "node_modules", pkgName, "bin", exe));
+    try {
+      const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
+      candidates.push(path.join(path.dirname(pkgJsonPath), "bin", exe));
+    } catch {
+      // Optional platform package not installed locally.
+    }
+  }
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+/**
+ * Resolves the compiled `ctxguard-core` Rust binary when present.
+ */
+export function findRustCoreBinary(cwd = process.cwd()): string | null {
+  return findNativeBinary("ctxguard-core", cwd);
+}
+
+/**
+ * Resolves the compiled `ctxguard-proxy` Go binary when present.
+ */
+export function findGoProxyBinary(cwd = process.cwd()): string | null {
+  return findNativeBinary("ctxguard-proxy", cwd);
 }
 
 type WorkerProc = ChildProcessByStdio<Writable, Readable, null>;
@@ -134,6 +182,7 @@ export class CtxGuardEngine {
   private readonly worker: RustRpcWorker | null;
   public readonly metrics: SavingsMetricsStore;
   public readonly audit: HmacAuditLedger;
+  public readonly circuit: SessionCircuitBreaker;
   public policy: CtxGuardPolicy;
 
   constructor(
@@ -144,6 +193,7 @@ export class CtxGuardEngine {
     this.worker = bin ? new RustRpcWorker(bin) : null;
     this.metrics = new SavingsMetricsStore(workspaceDir);
     this.audit = new HmacAuditLedger(workspaceDir);
+    this.circuit = new SessionCircuitBreaker(workspaceDir);
     this.policy = loadWorkspacePolicy(workspaceDir);
   }
 
@@ -192,6 +242,7 @@ export class CtxGuardEngine {
     options: ReadFileOptions = {},
     recordCommand = "read",
   ): Promise<OptimizeResult> {
+    const useAdaptive = options.adaptiveBudget ?? this.policy.adaptive_budget;
     let result: OptimizeResult;
     if (this.worker) {
       try {
@@ -204,15 +255,24 @@ export class CtxGuardEngine {
           end_line: options.endLine ?? null,
           max_tokens: options.maxTokens ?? null,
           full: Boolean(options.full),
+          turn: options.turn ?? null,
+          adaptive_budget: useAdaptive,
         });
       } catch {
-        result = this.fallback.readFile(filePath, content, options);
+        result = this.fallback.readFile(filePath, content, {
+          ...options,
+          adaptiveBudget: useAdaptive,
+        });
       }
     } else {
-      result = this.fallback.readFile(filePath, content, options);
+      result = this.fallback.readFile(filePath, content, {
+        ...options,
+        adaptiveBudget: useAdaptive,
+      });
     }
 
-    this.record(recordCommand, result, options.userId);
+    this.circuit.recordTokens(options.sessionId ?? "default", result.kept_tokens);
+    this.record(recordCommand, result, options.userId, options.sessionId);
     return result;
   }
 
@@ -221,7 +281,11 @@ export class CtxGuardEngine {
     maxTokens?: number,
     recordCommand = "log",
     userId?: string,
+    sessionId = "default",
+    turn?: number,
+    adaptiveBudget?: boolean,
   ): Promise<OptimizeResult> {
+    const useAdaptive = adaptiveBudget ?? this.policy.adaptive_budget;
     let result: OptimizeResult;
     if (this.worker) {
       try {
@@ -229,15 +293,27 @@ export class CtxGuardEngine {
           op: "compact_log",
           raw,
           max_tokens: maxTokens ?? null,
+          session_id: sessionId,
+          turn: turn ?? null,
+          adaptive_budget: useAdaptive,
         });
       } catch {
-        result = this.fallback.compactLog(raw, maxTokens);
+        result = this.fallback.compactLog(raw, maxTokens, {
+          sessionId,
+          turn,
+          adaptiveBudget: useAdaptive,
+        });
       }
     } else {
-      result = this.fallback.compactLog(raw, maxTokens);
+      result = this.fallback.compactLog(raw, maxTokens, {
+        sessionId,
+        turn,
+        adaptiveBudget: useAdaptive,
+      });
     }
 
-    this.record(recordCommand, result, userId);
+    this.circuit.recordTokens(sessionId, result.kept_tokens);
+    this.record(recordCommand, result, userId, sessionId);
     return result;
   }
 
@@ -246,7 +322,11 @@ export class CtxGuardEngine {
     maxTokens?: number,
     recordCommand = "json",
     userId?: string,
+    sessionId = "default",
+    turn?: number,
+    adaptiveBudget?: boolean,
   ): Promise<OptimizeResult> {
+    const useAdaptive = adaptiveBudget ?? this.policy.adaptive_budget;
     let result: OptimizeResult;
     if (this.worker) {
       try {
@@ -254,53 +334,109 @@ export class CtxGuardEngine {
           op: "fold_json",
           raw,
           max_tokens: maxTokens ?? null,
+          session_id: sessionId,
+          turn: turn ?? null,
+          adaptive_budget: useAdaptive,
         });
       } catch {
-        result = this.fallback.foldJson(raw, maxTokens);
+        result = this.fallback.foldJson(raw, maxTokens, {
+          sessionId,
+          turn,
+          adaptiveBudget: useAdaptive,
+        });
       }
     } else {
-      result = this.fallback.foldJson(raw, maxTokens);
+      result = this.fallback.foldJson(raw, maxTokens, {
+        sessionId,
+        turn,
+        adaptiveBudget: useAdaptive,
+      });
     }
 
-    this.record(recordCommand, result, userId);
+    this.circuit.recordTokens(sessionId, result.kept_tokens);
+    this.record(recordCommand, result, userId, sessionId);
     return result;
   }
 
   async compactAuto(raw: string, options: CompactOptions = {}): Promise<OptimizeResult> {
     const mode = options.mode ?? "auto";
     if (mode === "json") {
-      return this.foldJson(raw, options.maxTokens, "compact:json", options.userId);
+      return this.foldJson(
+        raw,
+        options.maxTokens,
+        "compact:json",
+        options.userId,
+        options.sessionId,
+        options.turn,
+        options.adaptiveBudget,
+      );
     }
     if (mode === "code") {
       return this.readFile(
         options.filenameHint ?? "snippet.ts",
         raw,
-        { maxTokens: options.maxTokens, userId: options.userId },
+        {
+          maxTokens: options.maxTokens,
+          userId: options.userId,
+          sessionId: options.sessionId,
+          turn: options.turn,
+          adaptiveBudget: options.adaptiveBudget,
+        },
         "compact:code",
       );
     }
     if (mode === "log") {
-      return this.compactLog(raw, options.maxTokens, "compact:log", options.userId);
+      return this.compactLog(
+        raw,
+        options.maxTokens,
+        "compact:log",
+        options.userId,
+        options.sessionId,
+        options.turn,
+        options.adaptiveBudget,
+      );
     }
 
     const trimmed = raw.trimStart();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
         JSON.parse(raw);
-        return this.foldJson(raw, options.maxTokens, "compact:json", options.userId);
+        return this.foldJson(
+          raw,
+          options.maxTokens,
+          "compact:json",
+          options.userId,
+          options.sessionId,
+          options.turn,
+          options.adaptiveBudget,
+        );
       } catch {
         // Fall through to log compaction.
       }
     }
-    return this.compactLog(raw, options.maxTokens, "compact:log", options.userId);
+    return this.compactLog(
+      raw,
+      options.maxTokens,
+      "compact:log",
+      options.userId,
+      options.sessionId,
+      options.turn,
+      options.adaptiveBudget,
+    );
   }
 
-  private record(command: string, result: OptimizeResult, userId?: string): void {
+  private record(
+    command: string,
+    result: OptimizeResult,
+    userId?: string,
+    sessionId?: string,
+  ): void {
     const usdSaved = estimateUsdSaved(result.saved_tokens, this.policy.price_per_million_input_usd);
     this.metrics.record({
       timestamp: new Date().toISOString(),
       user_id:
         userId ?? process.env.CTXGUARD_USER ?? process.env.USER ?? process.env.USERNAME ?? "local",
+      session_id: sessionId ?? "default",
       command,
       mode: result.mode,
       backend: result.backend ?? this.activeBackend,

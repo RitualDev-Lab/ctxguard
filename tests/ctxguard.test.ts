@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { CtxGuardEngine } from "../src/core/engine.js";
+import { buildSampleSessionTurns, runReplayBenchmark } from "../src/bench/runner.js";
+import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
+import { runDoctor } from "../src/doctor/checks.js";
 import {
   installIntegrations,
   processClaudeHook,
@@ -12,6 +16,7 @@ import {
 } from "../src/hooks/claude.js";
 import { alignPromptPayload, startLlmProxy } from "../src/proxy/llm-proxy.js";
 import { HmacAuditLedger } from "../src/security/audit.js";
+import { SessionCircuitBreaker } from "../src/security/circuit-breaker.js";
 import { parsePolicyToml } from "../src/security/policy.js";
 import { generateSkillMarkdown } from "../src/skill/generator.js";
 import { buildOtlpMetricsPayload, formatPrometheusMetrics } from "../src/telemetry/otel.js";
@@ -388,5 +393,138 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     } finally {
       fs.rmSync(skillDir, { recursive: true, force: true });
     }
+  });
+
+  it("streams SSE upstream responses zero-buffered and captures exact cache_read attribution", async () => {
+    let callNum = 0;
+    const mockUpstream = http.createServer((_req, res) => {
+      callNum += 1;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (callNum === 1) {
+        res.write(
+          'data: {"type":"message_start","message":{"usage":{"input_tokens":300,"cache_creation_input_tokens":1500,"cache_read_input_tokens":0}}}\n\n',
+        );
+      } else {
+        res.write(
+          'data: {"type":"message_start","message":{"usage":{"input_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}\n\n',
+        );
+      }
+      res.write('data: {"type":"message_delta","usage":{"output_tokens":42}}\n\n');
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+    const upAddr = mockUpstream.address() as AddressInfo;
+    const sseDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-sse-"));
+    const sseEngine = new CtxGuardEngine(sseDir, true);
+    const proxy = await startLlmProxy({
+      port: 0,
+      workspaceDir: sseDir,
+      engine: sseEngine,
+      upstreamUrl: `http://127.0.0.1:${upAddr.port}`,
+    });
+
+    try {
+      const r1 = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ctxguard-user": "sse-user",
+          "x-ctxguard-session": "sse-s1",
+        },
+        body: JSON.stringify({
+          system: "Prefix v1 instructions. ".repeat(15),
+          tools: [{ name: "a_tool", input_schema: {} }],
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+      const text1 = await r1.text();
+      assert.equal(text1.includes("cache_creation_input_tokens"), true);
+
+      // Second request mutates system prompt -> attributed as system_prompt_mutated
+      const r2 = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ctxguard-user": "sse-user",
+          "x-ctxguard-session": "sse-s1",
+        },
+        body: JSON.stringify({
+          system: "Prefix v2 MUTATED instructions. ".repeat(15),
+          tools: [{ name: "a_tool", input_schema: {} }],
+          messages: [{ role: "user", content: "hi again" }],
+        }),
+      });
+      await r2.text();
+
+      const stats = sseEngine.metrics.summarize(10);
+      assert.equal(stats.provider_cache_creation_tokens, 1500);
+      assert.equal(stats.provider_output_tokens, 84);
+      const lastEv = stats.recent[stats.recent.length - 1];
+      assert.equal(lastEv.cache_miss_reason, "system_prompt_mutated");
+    } finally {
+      await proxy.close();
+      sseEngine.close();
+      await new Promise<void>((resolve) => mockUpstream.close(() => resolve()));
+      fs.rmSync(sseDir, { recursive: true, force: true });
+    }
+  });
+
+  it("tightens token caps via adaptive turn depth and trips retry-loop circuit breakers", async () => {
+    const bigText = Array.from({ length: 400 }, (_, i) => `WARN line ${i} detail payload`).join(
+      "\n",
+    );
+    const early = await engine.compactLog(
+      bigText,
+      undefined,
+      "adapt:early",
+      "dev",
+      "adapt-s1",
+      2,
+      true,
+    );
+    const late = await engine.compactLog(
+      bigText,
+      undefined,
+      "adapt:late",
+      "dev",
+      "adapt-s1",
+      28,
+      true,
+    );
+    assert.equal(early.applied_budget, 4000);
+    assert.equal(late.applied_budget, 800);
+    assert.equal(late.kept_tokens < early.kept_tokens, true);
+    assert.equal(late.kept_tokens <= 900, true);
+    assert.equal(late.output.includes("fit ~800 token budget"), true);
+
+    const cbDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-cb-"));
+    try {
+      const cb = new SessionCircuitBreaker(cbDir);
+      for (let i = 1; i <= 5; i += 1) {
+        cb.recordCommandOutcome("s-loop", "npm test", 1, "ERROR: Assertion failed\n", 200, 5);
+      }
+      const check = cb.canExecuteCommand("s-loop", "npm test", 5);
+      assert.equal(check.tripped, true);
+      assert.equal(check.failure_count, 5);
+      assert.equal((check.reason ?? "").includes("circuit breaker"), true);
+    } finally {
+      fs.rmSync(cbDir, { recursive: true, force: true });
+    }
+  });
+
+  it("replays multi-turn sessions in ctxguard bench and validates ctxguard doctor diagnostics", async () => {
+    const report = await runReplayBenchmark(buildSampleSessionTurns());
+    assert.equal(report.session_turns, 8);
+    assert.equal(report.token_reduction_pct >= 50, true);
+    assert.equal(report.cache_read_reduction_pct >= 50, true);
+    assert.equal(report.signal_parity_pct, 100);
+    assert.equal(report.estimated_usd_saved > 0, true);
+
+    const doc = await runDoctor(tmpDir, "http://127.0.0.1:65432");
+    assert.equal(doc.healthy, true);
+    assert.ok(doc.checks.some((c) => c.name === "hmac_audit_ledger" && c.status === "ok"));
+    assert.equal(typeof platformPackageName("linux", "x64"), "string");
   });
 });

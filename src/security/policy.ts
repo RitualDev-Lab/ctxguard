@@ -9,6 +9,9 @@ export interface CtxGuardPolicy {
   denied_paths: string[];
   blocked_commands: string[];
   prefix_alignment: boolean;
+  adaptive_budget: boolean;
+  max_identical_failures: number;
+  max_session_tokens: number;
   price_per_million_input_usd: number;
   price_per_million_cache_read_usd: number;
   otel_endpoint?: string;
@@ -36,6 +39,9 @@ export function defaultPolicy(): CtxGuardPolicy {
       ":(){ :|:& };:",
     ],
     prefix_alignment: true,
+    adaptive_budget: true,
+    max_identical_failures: 5,
+    max_session_tokens: 250000,
     price_per_million_input_usd: 3.0,
     price_per_million_cache_read_usd: 0.3,
   };
@@ -64,6 +70,19 @@ export function parsePolicyToml(tomlRaw: string): CtxGuardPolicy {
       case "prefix_alignment":
         policy.prefix_alignment = val === "true";
         break;
+      case "adaptive_budget":
+        policy.adaptive_budget = val === "true";
+        break;
+      case "max_identical_failures": {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isFinite(parsed) && parsed > 0) policy.max_identical_failures = parsed;
+        break;
+      }
+      case "max_session_tokens": {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isFinite(parsed) && parsed > 0) policy.max_session_tokens = parsed;
+        break;
+      }
       case "default_max_tokens": {
         const parsed = Number.parseInt(val, 10);
         if (Number.isFinite(parsed) && parsed > 0) policy.default_max_tokens = parsed;
@@ -196,6 +215,9 @@ blocked_commands = ["rm -rf /", "mkfs", "dd if=", "curl * | sh", "wget * | bash"
 
 [cache]
 prefix_alignment = true
+adaptive_budget = true
+max_identical_failures = 5
+max_session_tokens = 250000
 
 [telemetry]
 otel_endpoint = ""

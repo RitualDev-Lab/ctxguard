@@ -8,6 +8,8 @@ export interface OptimizeResult {
   cache_hit: boolean;
   redactions_count?: number;
   redacted_types?: string[];
+  turn?: number;
+  applied_budget?: number;
   backend?: "rust" | "ts-fallback";
 }
 
@@ -19,6 +21,8 @@ export interface ReadFileOptions {
   maxTokens?: number;
   full?: boolean;
   redactSecrets?: boolean;
+  turn?: number;
+  adaptiveBudget?: boolean;
 }
 
 export interface CompactOptions {
@@ -26,11 +30,15 @@ export interface CompactOptions {
   mode?: "auto" | "log" | "json" | "code";
   filenameHint?: string;
   userId?: string;
+  sessionId?: string;
+  turn?: number;
+  adaptiveBudget?: boolean;
 }
 
 export interface SavingsEvent {
   timestamp: string;
   user_id?: string;
+  session_id?: string;
   command: string;
   mode: string;
   backend: "rust" | "ts-fallback";
@@ -41,6 +49,11 @@ export interface SavingsEvent {
   cache_hit: boolean;
   redactions_count?: number;
   estimated_usd_saved?: number;
+  provider_input_tokens?: number;
+  provider_output_tokens?: number;
+  provider_cache_read_tokens?: number;
+  provider_cache_creation_tokens?: number;
+  cache_miss_reason?: string;
 }
 
 export interface UserSavingsBreakdown {
@@ -50,6 +63,8 @@ export interface UserSavingsBreakdown {
   kept_tokens: number;
   saved_tokens: number;
   estimated_usd_saved: number;
+  provider_cache_read_tokens: number;
+  provider_cache_creation_tokens: number;
 }
 
 export interface StatsSummary {
@@ -61,6 +76,11 @@ export interface StatsSummary {
   cache_hits: number;
   total_redactions: number;
   estimated_usd_saved: number;
+  provider_cache_read_tokens: number;
+  provider_cache_creation_tokens: number;
+  provider_input_tokens: number;
+  provider_output_tokens: number;
+  cache_hit_ratio_pct: number;
   by_user: UserSavingsBreakdown[];
   recent: SavingsEvent[];
 }

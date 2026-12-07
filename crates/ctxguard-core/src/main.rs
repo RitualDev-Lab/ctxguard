@@ -15,16 +15,32 @@ enum RpcRequest {
         max_tokens: Option<usize>,
         #[serde(default)]
         full: bool,
+        #[serde(default)]
+        turn: Option<usize>,
+        #[serde(default)]
+        adaptive_budget: bool,
     },
     CompactLog {
         id: serde_json::Value,
         raw: String,
         max_tokens: Option<usize>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        turn: Option<usize>,
+        #[serde(default)]
+        adaptive_budget: bool,
     },
     FoldJson {
         id: serde_json::Value,
         raw: String,
         max_tokens: Option<usize>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        turn: Option<usize>,
+        #[serde(default)]
+        adaptive_budget: bool,
     },
     Health {
         id: serde_json::Value,
@@ -86,8 +102,10 @@ fn main() {
                 end_line,
                 max_tokens,
                 full,
+                turn,
+                adaptive_budget,
             }) => {
-                let res = engine.optimize_file_read(
+                let res = engine.optimize_file_read_with_turn(
                     &session_id,
                     &path,
                     &content,
@@ -95,6 +113,8 @@ fn main() {
                     end_line,
                     max_tokens,
                     full,
+                    turn,
+                    adaptive_budget,
                 );
                 let resp = RpcResponse {
                     id,
@@ -108,8 +128,17 @@ fn main() {
                 id,
                 raw,
                 max_tokens,
+                session_id,
+                turn,
+                adaptive_budget,
             }) => {
-                let res = engine.optimize_log(&raw, max_tokens);
+                let res = engine.optimize_log_with_turn(
+                    session_id.as_deref().unwrap_or("default"),
+                    &raw,
+                    max_tokens,
+                    turn,
+                    adaptive_budget,
+                );
                 let resp = RpcResponse {
                     id,
                     ok: true,
@@ -122,8 +151,17 @@ fn main() {
                 id,
                 raw,
                 max_tokens,
+                session_id,
+                turn,
+                adaptive_budget,
             }) => {
-                let res = engine.optimize_json(&raw, max_tokens);
+                let res = engine.optimize_json_with_turn(
+                    session_id.as_deref().unwrap_or("default"),
+                    &raw,
+                    max_tokens,
+                    turn,
+                    adaptive_budget,
+                );
                 let resp = RpcResponse {
                     id,
                     ok: true,

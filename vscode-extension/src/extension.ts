@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import * as vscode from "vscode";
 
@@ -15,6 +16,8 @@ interface SavingsEvent {
   cache_hit: boolean;
   redactions_count?: number;
   estimated_usd_saved?: number;
+  provider_cache_read_tokens?: number;
+  cache_miss_reason?: string;
 }
 
 interface TelemetrySummary {
@@ -24,13 +27,61 @@ interface TelemetrySummary {
   savedTokens: number;
   reductionPct: number;
   cacheHits: number;
+  cacheReadTokens: number;
+  cacheHitRatioPct: number;
   redactions: number;
   usdSaved: number;
+  source: "proxy" | "local-jsonl";
   recent: SavingsEvent[];
 }
 
 function getWorkspaceRoot(): string | undefined {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+}
+
+function fetchProxyStats(proxyUrl: string): Promise<TelemetrySummary | null> {
+  return new Promise((resolve) => {
+    const req = http.get(`${proxyUrl.replace(/\/+$/, "")}/api/stats`, { timeout: 1200 }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        resolve(null);
+        return;
+      }
+      let raw = "";
+      res.setEncoding("utf-8");
+      res.on("data", (chunk) => {
+        raw += chunk;
+      });
+      res.on("end", () => {
+        try {
+          const d = JSON.parse(raw) as Record<string, unknown>;
+          resolve({
+            totalEvents: Number(d.total_events ?? 0),
+            rawTokens: Number(d.total_raw_tokens ?? 0),
+            keptTokens: Number(d.total_kept_tokens ?? 0),
+            savedTokens: Number(d.total_saved_tokens ?? 0),
+            reductionPct: Number(d.overall_reduction_pct ?? 0),
+            cacheHits: Number(d.cache_hits ?? 0),
+            cacheReadTokens: Number(d.provider_cache_read_tokens ?? 0),
+            cacheHitRatioPct: Number(d.cache_hit_ratio_pct ?? 0),
+            redactions: Number(d.total_redactions ?? 0),
+            usdSaved: Number(d.estimated_usd_saved ?? 0),
+            source: "proxy",
+            recent: Array.isArray(d.recent)
+              ? (d.recent as SavingsEvent[]).slice(-15).reverse()
+              : [],
+          });
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
 }
 
 function loadMetricsSummary(root: string): TelemetrySummary {
@@ -43,8 +94,11 @@ function loadMetricsSummary(root: string): TelemetrySummary {
       savedTokens: 0,
       reductionPct: 0,
       cacheHits: 0,
+      cacheReadTokens: 0,
+      cacheHitRatioPct: 0,
       redactions: 0,
       usdSaved: 0,
+      source: "local-jsonl",
       recent: [],
     };
   }
@@ -66,6 +120,7 @@ function loadMetricsSummary(root: string): TelemetrySummary {
   let keptTokens = 0;
   let savedTokens = 0;
   let cacheHits = 0;
+  let cacheReadTokens = 0;
   let redactions = 0;
   let usdSaved = 0;
 
@@ -73,6 +128,7 @@ function loadMetricsSummary(root: string): TelemetrySummary {
     rawTokens += ev.raw_tokens || 0;
     keptTokens += ev.kept_tokens || 0;
     savedTokens += ev.saved_tokens || 0;
+    cacheReadTokens += ev.provider_cache_read_tokens || 0;
     if (ev.cache_hit) cacheHits += 1;
     redactions += ev.redactions_count || 0;
     usdSaved += ev.estimated_usd_saved ?? (ev.saved_tokens / 1_000_000) * 3.0;
@@ -87,8 +143,11 @@ function loadMetricsSummary(root: string): TelemetrySummary {
     savedTokens,
     reductionPct,
     cacheHits,
+    cacheReadTokens,
+    cacheHitRatioPct: 0,
     redactions,
     usdSaved: Math.round(usdSaved * 10000) / 10000,
+    source: "local-jsonl",
     recent: events.slice(-15).reverse(),
   };
 }
@@ -151,8 +210,8 @@ function buildWebviewHtml(
         <td><code>${escapeHtml(ev.command)}</code></td>
         <td>${escapeHtml(ev.mode)}</td>
         <td>${ev.raw_tokens} &rarr; ${ev.kept_tokens}</td>
-        <td>${ev.reduction_pct}%</td>
-        <td>${ev.redactions_count ?? 0}</td>
+        <td>${ev.provider_cache_read_tokens ?? 0}</td>
+        <td>${escapeHtml(ev.cache_miss_reason ?? (ev.cache_hit ? "cache_hit" : "-"))}</td>
       </tr>`,
     )
     .join("");
@@ -163,25 +222,26 @@ function buildWebviewHtml(
   <meta charset="utf-8" />
   <style>
     body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 16px; }
-    .grid { display: grid; grid-template-columns: repeat(4, minmax(120px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .grid { display: grid; grid-template-columns: repeat(5, minmax(110px, 1fr)); gap: 10px; margin-bottom: 18px; }
     .card { border: 1px solid var(--vscode-panel-border); border-radius: 8px; padding: 12px; }
     .label { opacity: 0.75; font-size: 11px; text-transform: uppercase; }
-    .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .val { font-size: 19px; font-weight: 700; margin-top: 4px; }
     table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12px; }
     th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--vscode-panel-border); }
   </style>
 </head>
 <body>
   <h2>ctxguard Live Token Savings Telemetry</h2>
-  <p>Audit Ledger: <strong>${audit.valid ? `Valid (${audit.total} entries)` : "TAMPERED"}</strong></p>
+  <p>Source: <code>${summary.source}</code> &bull; Audit Ledger: <strong>${audit.valid ? `Valid (${audit.total} entries)` : "TAMPERED"}</strong></p>
   <div class="grid">
     <div class="card"><div class="label">Reduction</div><div class="val">${summary.reductionPct}%</div></div>
     <div class="card"><div class="label">Saved Tokens</div><div class="val">${summary.savedTokens.toLocaleString()}</div></div>
+    <div class="card"><div class="label">Cache Read</div><div class="val">${summary.cacheReadTokens.toLocaleString()}</div></div>
     <div class="card"><div class="label">Est. USD Saved</div><div class="val">$${summary.usdSaved.toFixed(4)}</div></div>
     <div class="card"><div class="label">Secrets Redacted</div><div class="val">${summary.redactions}</div></div>
   </div>
   <table>
-    <thead><tr><th>Time</th><th>Command</th><th>Mode</th><th>Tokens</th><th>Saved</th><th>Redacted</th></tr></thead>
+    <thead><tr><th>Time</th><th>Command</th><th>Mode</th><th>Tokens</th><th>Cache Read</th><th>Attribution</th></tr></thead>
     <tbody>${rows || '<tr><td colspan="6">No ctxguard events recorded yet.</td></tr>'}</tbody>
   </table>
 </body>
@@ -195,15 +255,16 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let activePanel: vscode.WebviewPanel | undefined;
 
-  const refresh = () => {
+  const refresh = async () => {
     const root = getWorkspaceRoot();
     if (!root) {
       statusBar.hide();
       return;
     }
-    const summary = loadMetricsSummary(root);
+    const proxyUrl = process.env.CTXGUARD_PROXY_URL ?? "http://127.0.0.1:4870";
+    const summary = (await fetchProxyStats(proxyUrl)) ?? loadMetricsSummary(root);
     statusBar.text = `$(pulse) ctxguard: ${summary.reductionPct}% saved ($${summary.usdSaved.toFixed(3)})`;
-    statusBar.tooltip = `Saved ${summary.savedTokens.toLocaleString()} tokens across ${summary.totalEvents} events (${summary.redactions} secrets redacted)`;
+    statusBar.tooltip = `Source: ${summary.source} | Saved ${summary.savedTokens.toLocaleString()} tokens | Provider Cache Read: ${summary.cacheReadTokens.toLocaleString()}`;
     statusBar.show();
 
     if (activePanel) {
@@ -231,10 +292,10 @@ export function activate(context: vscode.ExtensionContext): void {
           activePanel = undefined;
         });
       }
-      refresh();
+      void refresh();
       activePanel.reveal();
     }),
-    vscode.commands.registerCommand("ctxguard.refreshTelemetry", refresh),
+    vscode.commands.registerCommand("ctxguard.refreshTelemetry", () => void refresh()),
     vscode.commands.registerCommand("ctxguard.verifyAudit", () => {
       const root = getWorkspaceRoot();
       if (!root) return;
@@ -251,9 +312,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  const timer = setInterval(refresh, 5000);
+  const timer = setInterval(() => void refresh(), 3000);
   context.subscriptions.push({ dispose: () => clearInterval(timer) });
-  refresh();
+  void refresh();
 }
 
 export function deactivate(): void {}

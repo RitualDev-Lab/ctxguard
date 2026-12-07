@@ -7,6 +7,8 @@ pub mod policy;
 pub mod redact;
 pub mod tokenizer;
 
+use std::collections::HashMap;
+use std::sync::Mutex;
 use ast::{outline_code, AstLanguage, SkeletonOptions};
 use diff_cache::{DiffCacheOutcome, SessionDiffCache};
 use json_fold::{fold_json_str, JsonFoldOptions};
@@ -26,6 +28,22 @@ pub struct OptimizeResponse {
     pub cache_hit: bool,
     pub redactions_count: usize,
     pub redacted_types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_budget: Option<usize>,
+}
+
+/// Phase 4 Adaptive Token Budgeting by session turn depth.
+/// Tightens caps smoothly as sessions grow deeper while keeping prior turns immutable.
+pub fn adaptive_token_budget(turn: usize, explicit_cap: Option<usize>) -> usize {
+    let tier_cap = match turn {
+        0..=5 => 4000,
+        6..=15 => 2000,
+        16..=25 => 1200,
+        _ => 800,
+    };
+    explicit_cap.map_or(tier_cap, |c| c.min(tier_cap))
 }
 
 impl OptimizeResponse {
@@ -56,15 +74,24 @@ impl OptimizeResponse {
             cache_hit,
             redactions_count,
             redacted_types,
+            turn: None,
+            applied_budget: None,
         }
+    }
+
+    pub fn with_turn_budget(mut self, turn: Option<usize>, applied_budget: Option<usize>) -> Self {
+        self.turn = turn;
+        self.applied_budget = applied_budget;
+        self
     }
 }
 
 /// High-level optimization pipeline backed by Tree-sitter, tiktoken-rs, secret redaction,
-/// log compaction, and session diff caching.
+/// adaptive turn budgeting, log compaction, and session diff caching.
 pub struct ContextEngine {
     pub diff_cache: SessionDiffCache,
     pub encoding: TokenizerEncoding,
+    session_turns: Mutex<HashMap<String, usize>>,
 }
 
 impl Default for ContextEngine {
@@ -72,6 +99,7 @@ impl Default for ContextEngine {
         Self {
             diff_cache: SessionDiffCache::new(),
             encoding: TokenizerEncoding::O200kBase,
+            session_turns: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -79,6 +107,31 @@ impl Default for ContextEngine {
 impl ContextEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn next_session_turn(&self, session_id: &str, explicit_turn: Option<usize>) -> usize {
+        if let Some(t) = explicit_turn {
+            return t.max(1);
+        }
+        let mut guard = self.session_turns.lock().expect("turn lock");
+        let entry = guard.entry(session_id.to_string()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn resolve_budget(
+        &self,
+        session_id: &str,
+        explicit_cap: Option<usize>,
+        turn: Option<usize>,
+        adaptive: bool,
+    ) -> (Option<usize>, Option<usize>) {
+        if !adaptive && turn.is_none() {
+            return (explicit_cap, None);
+        }
+        let current_turn = self.next_session_turn(session_id, turn);
+        let cap = adaptive_token_budget(current_turn, explicit_cap);
+        (Some(cap), Some(current_turn))
     }
 
     pub fn optimize_file_read(
@@ -91,6 +144,26 @@ impl ContextEngine {
         max_tokens: Option<usize>,
         full: bool,
     ) -> OptimizeResponse {
+        self.optimize_file_read_with_turn(
+            session_id, path, content, start_line, end_line, max_tokens, full, None, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn optimize_file_read_with_turn(
+        &self,
+        session_id: &str,
+        path: &str,
+        content: &str,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        max_tokens: Option<usize>,
+        full: bool,
+        turn: Option<usize>,
+        adaptive: bool,
+    ) -> OptimizeResponse {
+        let (effective_cap, resolved_turn) =
+            self.resolve_budget(session_id, max_tokens, turn, adaptive);
         // Pre-ingestion secret redaction before touching AST or diff cache.
         let red = redact_secrets(content);
         let clean_content = red.text;
@@ -109,7 +182,7 @@ impl ContextEngine {
             } else {
                 String::new()
             };
-            let (final_out, _, _, _) = match max_tokens {
+            let (final_out, _, _, _) = match effective_cap {
                 Some(cap) => enforce_token_budget(&slice, cap, self.encoding),
                 None => (slice.clone(), 0, 0, false),
             };
@@ -121,7 +194,8 @@ impl ContextEngine {
                 red.redactions_count,
                 red.redacted_types,
                 self.encoding,
-            );
+            )
+            .with_turn_budget(resolved_turn, effective_cap);
         }
 
         match self.diff_cache.check_and_update(session_id, path, &clean_content) {
@@ -134,10 +208,11 @@ impl ContextEngine {
                     red.redactions_count,
                     red.redacted_types,
                     self.encoding,
-                );
+                )
+                .with_turn_budget(resolved_turn, effective_cap);
             }
             DiffCacheOutcome::Delta { diff, .. } if !full => {
-                let final_out = match max_tokens {
+                let final_out = match effective_cap {
                     Some(cap) => enforce_token_budget(&diff, cap, self.encoding).0,
                     None => diff,
                 };
@@ -149,7 +224,8 @@ impl ContextEngine {
                     red.redactions_count,
                     red.redacted_types,
                     self.encoding,
-                );
+                )
+                .with_turn_budget(resolved_turn, effective_cap);
             }
             _ => {}
         }
@@ -168,7 +244,7 @@ impl ContextEngine {
             clean_content.clone()
         };
 
-        let final_out = match max_tokens {
+        let final_out = match effective_cap {
             Some(cap) => enforce_token_budget(&transformed, cap, self.encoding).0,
             None => transformed,
         };
@@ -191,12 +267,26 @@ impl ContextEngine {
             red.redacted_types,
             self.encoding,
         )
+        .with_turn_budget(resolved_turn, effective_cap)
     }
 
     pub fn optimize_log(&self, raw: &str, max_tokens: Option<usize>) -> OptimizeResponse {
+        self.optimize_log_with_turn("default", raw, max_tokens, None, false)
+    }
+
+    pub fn optimize_log_with_turn(
+        &self,
+        session_id: &str,
+        raw: &str,
+        max_tokens: Option<usize>,
+        turn: Option<usize>,
+        adaptive: bool,
+    ) -> OptimizeResponse {
+        let (effective_cap, resolved_turn) =
+            self.resolve_budget(session_id, max_tokens, turn, adaptive);
         let red = redact_secrets(raw);
         let compacted = compact_log(&red.text, &LogCompactionOptions::default());
-        let final_out = match max_tokens {
+        let final_out = match effective_cap {
             Some(cap) => enforce_token_budget(&compacted, cap, self.encoding).0,
             None => compacted,
         };
@@ -209,13 +299,27 @@ impl ContextEngine {
             red.redacted_types,
             self.encoding,
         )
+        .with_turn_budget(resolved_turn, effective_cap)
     }
 
     pub fn optimize_json(&self, raw: &str, max_tokens: Option<usize>) -> OptimizeResponse {
+        self.optimize_json_with_turn("default", raw, max_tokens, None, false)
+    }
+
+    pub fn optimize_json_with_turn(
+        &self,
+        session_id: &str,
+        raw: &str,
+        max_tokens: Option<usize>,
+        turn: Option<usize>,
+        adaptive: bool,
+    ) -> OptimizeResponse {
+        let (effective_cap, resolved_turn) =
+            self.resolve_budget(session_id, max_tokens, turn, adaptive);
         let red = redact_secrets(raw);
         let folded = fold_json_str(&red.text, &JsonFoldOptions::default())
             .unwrap_or_else(|_| compact_log(&red.text, &LogCompactionOptions::default()));
-        let final_out = match max_tokens {
+        let final_out = match effective_cap {
             Some(cap) => enforce_token_budget(&folded, cap, self.encoding).0,
             None => folded,
         };
@@ -228,5 +332,22 @@ impl ContextEngine {
             red.redacted_types,
             self.encoding,
         )
+        .with_turn_budget(resolved_turn, effective_cap)
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_budget_tightens_by_turn_depth() {
+        assert_eq!(adaptive_token_budget(1, None), 4000);
+        assert_eq!(adaptive_token_budget(5, None), 4000);
+        assert_eq!(adaptive_token_budget(10, None), 2000);
+        assert_eq!(adaptive_token_budget(20, None), 1200);
+        assert_eq!(adaptive_token_budget(30, None), 800);
+        assert_eq!(adaptive_token_budget(30, Some(500)), 500);
+        assert_eq!(adaptive_token_budget(30, Some(3000)), 800);
     }
 }

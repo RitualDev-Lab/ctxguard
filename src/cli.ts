@@ -2,7 +2,14 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  buildSampleSessionTurns,
+  formatBenchmarkReport,
+  parseJsonlSession,
+  runReplayBenchmark,
+} from "./bench/runner.js";
 import { CtxGuardEngine } from "./core/engine.js";
+import { formatDoctorReport, runDoctor } from "./doctor/checks.js";
 import { installIntegrations, processClaudeHook } from "./hooks/claude.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
@@ -22,8 +29,10 @@ COMMANDS:
   read <file> [opts]        Output AST skeleton, targeted line span, or SHA-256 session diff
   compact [opts]            Read stdin and emit noise-stripped, deduplicated, budgeted output
   mcp                       Start stdio MCP Context Proxy server (ctx_read_file, ctx_exec, ...)
-  proxy [opts]              Start HTTP LLM Reverse Proxy + live /dashboard + /metrics
+  proxy [opts]              Start zero-buffering SSE LLM Reverse Proxy + /dashboard + /metrics
   dashboard [opts]          Start standalone live web telemetry dashboard (/dashboard)
+  bench [file.jsonl]        Replay session logs with vs. without ctxguard and prove USD/cache savings
+  doctor [opts]             Diagnose Rust/Go native binaries, hooks, policy, audit & proxy health
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
   skill [opts]              Generate repo-tailored SKILL.md for coding agents
   audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
@@ -34,6 +43,8 @@ COMMANDS:
 OPTIONS:
   --max-tokens <n>          Maximum output token budget
   --session <id>            Session identifier for SHA-256 diff cache (default: default)
+  --turn <n>                Explicit turn depth for adaptive token budgeting
+  --adaptive                Enable turn-depth adaptive token caps (4000 -> 800)
   --user <id>               User attribution ID for multi-user telemetry
   --start <line>            1-based start line for 'read'
   --end <line>              1-based end line for 'read'
@@ -42,6 +53,8 @@ OPTIONS:
   --port <n>                HTTP port for proxy / dashboard (default: 4870)
   --host <addr>             HTTP bind host (default: 127.0.0.1)
   --upstream <url>          Upstream LLM API base URL (default: https://api.anthropic.com)
+  --proxy <url>             Proxy URL for 'doctor' health ping (default: http://127.0.0.1:4870)
+  --sample                  Run built-in multi-turn session fixture in 'bench'
   --type <path|command>     Target type for 'policy check' (default: path)
   --write                   Write generated SKILL.md to disk in 'skill' command
   --policy                  Write starter ctxguard.toml policy file during 'init'
@@ -84,6 +97,9 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
   const cmdArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : args;
 
   const maxTokens = getNumFlag(flagSlice, "--max-tokens") ?? 2000;
+  const sessionId = getFlagValue(flagSlice, "--session") ?? "cli";
+  const turn = getNumFlag(flagSlice, "--turn");
+  const adaptive = flagSlice.includes("--adaptive");
   const showStats = flagSlice.includes("--stats");
 
   if (cmdArgs.length === 0) {
@@ -94,8 +110,30 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
   const fullCmd = cmdArgs.join(" ");
   const policyDecision = engine.checkCommandPolicy(fullCmd);
   if (!policyDecision.allowed) {
-    engine.recordAudit({ action: "cli:wrap", target: fullCmd, decision: "deny" });
+    engine.recordAudit({
+      session_id: sessionId,
+      action: "cli:wrap",
+      target: fullCmd,
+      decision: "deny",
+    });
     console.error(`[ctxguard sandbox blocked] ${policyDecision.reason ?? fullCmd}`);
+    return 1;
+  }
+
+  const breaker = engine.circuit.canExecuteCommand(
+    sessionId,
+    fullCmd,
+    engine.policy.max_identical_failures,
+    engine.policy.max_session_tokens,
+  );
+  if (breaker.tripped) {
+    engine.recordAudit({
+      session_id: sessionId,
+      action: "cli:circuit_breaker",
+      target: fullCmd,
+      decision: "deny",
+    });
+    console.error(`[ctxguard circuit-breaker] ${breaker.reason ?? "Runaway retry loop stopped"}`);
     return 1;
   }
 
@@ -122,9 +160,22 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
     maxTokens,
     `wrap:${cmdArgs[0]}`,
     getFlagValue(flagSlice, "--user"),
+    sessionId,
+    turn,
+    adaptive,
+  );
+  engine.circuit.recordCommandOutcome(
+    sessionId,
+    fullCmd,
+    result.code,
+    optimized.output,
+    optimized.kept_tokens,
+    engine.policy.max_identical_failures,
+    engine.policy.max_session_tokens,
   );
   engine.recordAudit({
     actor: getFlagValue(flagSlice, "--user"),
+    session_id: sessionId,
     action: "cli:wrap",
     target: fullCmd,
     decision: "allow",
@@ -189,6 +240,8 @@ async function main(): Promise<void> {
             endLine: getNumFlag(args, "--end"),
             maxTokens: getNumFlag(args, "--max-tokens"),
             full: args.includes("--full"),
+            turn: getNumFlag(args, "--turn"),
+            adaptiveBudget: args.includes("--adaptive"),
           },
           `read:${filePath}`,
         );
@@ -268,6 +321,29 @@ async function main(): Promise<void> {
           process.once("SIGINT", shutdown);
           process.once("SIGTERM", shutdown);
         });
+        break;
+      }
+      case "bench": {
+        const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
+        const turns = targetArg
+          ? parseJsonlSession(fs.readFileSync(path.resolve(process.cwd(), targetArg), "utf-8"))
+          : buildSampleSessionTurns();
+        const report = await runReplayBenchmark(turns);
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatBenchmarkReport(report));
+        }
+        break;
+      }
+      case "doctor": {
+        const report = await runDoctor(process.cwd(), getFlagValue(args, "--proxy"));
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatDoctorReport(report));
+        }
+        if (!report.healthy) process.exit(1);
         break;
       }
       case "skill": {
@@ -351,7 +427,7 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(summary, null, 2));
         } else {
           console.log(
-            `ctxguard stats: events=${summary.total_events} raw=${summary.total_raw_tokens} kept=${summary.total_kept_tokens} saved=${summary.total_saved_tokens} (${summary.overall_reduction_pct}% saved) usd_saved=$${summary.estimated_usd_saved.toFixed(4)} redactions=${summary.total_redactions} cache_hits=${summary.cache_hits}`,
+            `ctxguard stats: events=${summary.total_events} raw=${summary.total_raw_tokens} kept=${summary.total_kept_tokens} saved=${summary.total_saved_tokens} (${summary.overall_reduction_pct}% saved) cache_read=${summary.provider_cache_read_tokens} hit_ratio=${summary.cache_hit_ratio_pct}% usd_saved=$${summary.estimated_usd_saved.toFixed(4)} redactions=${summary.total_redactions} cache_hits=${summary.cache_hits}`,
           );
         }
         break;
