@@ -46,10 +46,11 @@ jobs:
             import { CtxGuardEngine } from "./dist/core/engine.js";
             const engine = new CtxGuardEngine(process.cwd());
             assert.equal(engine.activeBackend, "rust");
-            const raw = String.fromCharCode(27) + "[32m✔ ok 1" + String.fromCharCode(27) + "[0m\nERROR: boom\nERROR: boom\n";
+            const raw = String.fromCharCode(27) + "[32m✔ ok 1" + String.fromCharCode(27) + "[0m\nERROR: AKIAIOSFODNN7EXAMPLE\nERROR: AKIAIOSFODNN7EXAMPLE\n";
             const res = await engine.compactLog(raw);
             assert.equal(res.backend, "rust");
             assert.equal(res.output.includes("[x2 repeated]"), true);
+            assert.equal(res.output.includes("[REDACTED:AWS_ACCESS_KEY]"), true);
             engine.close();
           '
 
@@ -84,3 +85,62 @@ jobs:
 
       - name: Run Test Suite
         run: npm test
+
+  go-proxy:
+    name: Go Reverse Proxy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go-proxy/go.mod
+
+      - name: Test & Build Go Reverse Proxy
+        working-directory: go-proxy
+        run: |
+          go test -v ./...
+          go build ./...
+
+  python-sdk:
+    name: Python SDK (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Python SDK Unit Tests & Build Package
+        working-directory: sdks/python
+        run: |
+          python -B -m unittest discover -s tests -v
+          python -m pip install --upgrade pip build
+          python -m build
+
+  vscode-extension:
+    name: VS Code Extension Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Typecheck & Compile VS Code Extension
+        working-directory: vscode-extension
+        run: |
+          npm install --no-audit --no-fund
+          npm run typecheck
+          npm run build

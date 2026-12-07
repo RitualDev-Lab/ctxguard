@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctxguard"
+version = "0.1.0"
+description = "Enterprise Context Optimization & Prompt-Cache Alignment Gateway SDK for Python agents"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+  { name = "RitualDev-Lab", email = "security@ritualdev.io" }
+]
+keywords = ["llm", "mcp", "context", "tokens", "prompt-cache", "security", "otel"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Build Tools"
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/RitualDev-Lab/ctxguard"
+Repository = "https://github.com/RitualDev-Lab/ctxguard"
+
+[tool.setuptools.packages.find]
+include = ["ctxguard*"]

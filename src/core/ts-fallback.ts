@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import path from "node:path";
+import { type RedactionReport, redactSecrets } from "../security/redact.js";
 import type { OptimizeResult, ReadFileOptions } from "../types.js";
 
 // Match CSI / SGR ANSI escape sequences safely.
@@ -101,10 +102,11 @@ function isDisposableNoise(line: string): boolean {
 }
 
 export function compactLogText(raw: string, maxTokens?: number): OptimizeResult {
+  const redaction = redactSecrets(raw);
   const cleaned: string[] = [];
   let noiseDropped = 0;
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of redaction.text.split(/\r?\n/)) {
     const afterCr = line.split("\r").pop() ?? line;
     const stripped = afterCr.replace(ANSI_REGEX, "").trimEnd();
     if (isDisposableNoise(stripped)) {
@@ -151,7 +153,7 @@ export function compactLogText(raw: string, maxTokens?: number): OptimizeResult 
   if (maxTokens) {
     output = enforceTokenBudget(output, maxTokens).text;
   }
-  return buildResult(raw, output, "log_compact", false);
+  return buildResult(raw, output, "log_compact", false, redaction);
 }
 
 function foldJsonValue(val: unknown, depth: number, maxDepth = 3, maxArray = 4): unknown {
@@ -188,9 +190,10 @@ function foldJsonValue(val: unknown, depth: number, maxDepth = 3, maxArray = 4):
 }
 
 export function foldJsonText(raw: string, maxTokens?: number): OptimizeResult {
+  const redaction = redactSecrets(raw);
   let output: string;
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(redaction.text);
     output = JSON.stringify(foldJsonValue(parsed, 0), null, 2);
   } catch {
     return compactLogText(raw, maxTokens);
@@ -198,7 +201,7 @@ export function foldJsonText(raw: string, maxTokens?: number): OptimizeResult {
   if (maxTokens) {
     output = enforceTokenBudget(output, maxTokens).text;
   }
-  return buildResult(raw, output, "json_fold", false);
+  return buildResult(raw, output, "json_fold", false, redaction);
 }
 
 const CODE_EXTS = new Set([
@@ -314,7 +317,12 @@ export class FallbackEngine {
   private readonly diffCache = new Map<string, CacheEntry>();
 
   readFile(filePath: string, content: string, options: ReadFileOptions = {}): OptimizeResult {
-    const lines = content.split(/\r?\n/);
+    const redaction =
+      options.redactSecrets === false
+        ? { text: content, redactions_count: 0, redacted_types: [] }
+        : redactSecrets(content);
+    const safeContent = redaction.text;
+    const lines = safeContent.split(/\r?\n/);
 
     if (options.startLine !== undefined || options.endLine !== undefined) {
       const start = Math.max(1, options.startLine ?? 1);
@@ -329,18 +337,18 @@ export class FallbackEngine {
       const finalText = options.maxTokens
         ? enforceTokenBudget(sliced, options.maxTokens).text
         : sliced;
-      return buildResult(content, finalText, "span", false);
+      return buildResult(content, finalText, "span", false, redaction);
     }
 
     const session = options.sessionId ?? "default";
     const key = `${session}::${path.resolve(filePath)}`;
-    const sha256 = crypto.createHash("sha256").update(content).digest("hex");
+    const sha256 = crypto.createHash("sha256").update(safeContent).digest("hex");
     const prev = this.diffCache.get(key);
 
     if (prev) {
       if (prev.sha256 === sha256) {
         const stub = `[ctxguard: \`${filePath}\` unchanged since turn ${prev.turn} (sha256: ${sha256.slice(0, 12)}, ${lines.length} lines) — reuse version already in context]`;
-        return buildResult(content, stub, "diff_unchanged", true);
+        return buildResult(content, stub, "diff_unchanged", true, redaction);
       }
 
       if (!options.full) {
@@ -350,20 +358,20 @@ export class FallbackEngine {
         const finalText = options.maxTokens
           ? enforceTokenBudget(delta, options.maxTokens).text
           : delta;
-        return buildResult(content, finalText, "diff_delta", true);
+        return buildResult(content, finalText, "diff_delta", true, redaction);
       }
     } else {
       this.diffCache.set(key, { sha256, turn: 1, lines });
     }
 
-    let transformed = content;
+    let transformed = safeContent;
     let mode = "full";
     if (!options.full) {
       if (isCodeFile(filePath)) {
-        transformed = outlineCodeFallback(filePath, content);
-        mode = transformed !== content ? "ast_skeleton" : "passthrough";
+        transformed = outlineCodeFallback(filePath, safeContent);
+        mode = transformed !== safeContent ? "ast_skeleton" : "passthrough";
       } else if (filePath.toLowerCase().endsWith(".json")) {
-        transformed = foldJsonText(content).output;
+        transformed = foldJsonText(safeContent).output;
         mode = "json_fold";
       } else {
         mode = "passthrough";
@@ -374,7 +382,7 @@ export class FallbackEngine {
       transformed = enforceTokenBudget(transformed, options.maxTokens).text;
     }
 
-    return buildResult(content, transformed, mode, false);
+    return buildResult(content, transformed, mode, false, redaction);
   }
 
   compactLog(raw: string, maxTokens?: number): OptimizeResult {
@@ -425,6 +433,7 @@ function buildResult(
   optimized: string,
   mode: string,
   cacheHit: boolean,
+  redaction?: RedactionReport,
 ): OptimizeResult {
   const rawTokens = estimateTokens(raw);
   const keptTokens = estimateTokens(optimized);
@@ -438,6 +447,8 @@ function buildResult(
     reduction_pct: reductionPct,
     mode,
     cache_hit: cacheHit,
+    redactions_count: redaction?.redactions_count ?? 0,
+    redacted_types: redaction?.redacted_types ?? [],
     backend: "ts-fallback",
   };
 }

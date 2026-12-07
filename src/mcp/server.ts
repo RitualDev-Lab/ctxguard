@@ -38,6 +38,24 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
       full: z.boolean().optional().describe("Return full raw content instead of AST skeleton"),
     },
     async ({ path: reqPath, session_id, max_tokens, full }) => {
+      const policyDecision = engine.checkPathPolicy(reqPath);
+      if (!policyDecision.allowed) {
+        engine.recordAudit({
+          session_id: session_id ?? "mcp",
+          action: "mcp:read_file",
+          target: reqPath,
+          decision: "deny",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[ctxguard policy denied] ${policyDecision.reason ?? reqPath}`,
+            },
+          ],
+          isError: true,
+        };
+      }
       const absPath = resolveSafePath(workspaceDir, reqPath);
       const content = fs.readFileSync(absPath, "utf-8");
       const res = await engine.readFile(
@@ -46,11 +64,20 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
         { sessionId: session_id ?? "mcp", maxTokens: max_tokens, full },
         `mcp:read:${reqPath}`,
       );
+      engine.recordAudit({
+        session_id: session_id ?? "mcp",
+        action: "mcp:read_file",
+        target: reqPath,
+        decision: "allow",
+        redactions_count: res.redactions_count ?? 0,
+        raw_tokens: res.raw_tokens,
+        kept_tokens: res.kept_tokens,
+      });
       return {
         content: [
           {
             type: "text",
-            text: `${res.output}\n\n[ctxguard mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%)]`,
+            text: `${res.output}\n\n[ctxguard mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%) redacted=${res.redactions_count ?? 0}]`,
           },
         ],
       };
@@ -67,6 +94,20 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
       max_tokens: z.number().int().positive().optional().describe("Optional max token cap"),
     },
     async ({ path: reqPath, start_line, end_line, max_tokens }) => {
+      const policyDecision = engine.checkPathPolicy(reqPath);
+      if (!policyDecision.allowed) {
+        engine.recordAudit({
+          action: "mcp:read_span",
+          target: reqPath,
+          decision: "deny",
+        });
+        return {
+          content: [
+            { type: "text", text: `[ctxguard policy denied] ${policyDecision.reason ?? reqPath}` },
+          ],
+          isError: true,
+        };
+      }
       const absPath = resolveSafePath(workspaceDir, reqPath);
       const content = fs.readFileSync(absPath, "utf-8");
       const res = await engine.readFile(
@@ -75,6 +116,14 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
         { startLine: start_line, endLine: end_line, maxTokens: max_tokens },
         `mcp:span:${reqPath}`,
       );
+      engine.recordAudit({
+        action: "mcp:read_span",
+        target: reqPath,
+        decision: "allow",
+        redactions_count: res.redactions_count ?? 0,
+        raw_tokens: res.raw_tokens,
+        kept_tokens: res.kept_tokens,
+      });
       return {
         content: [{ type: "text", text: res.output }],
       };
@@ -100,7 +149,25 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
         .describe("Command timeout in milliseconds (default: 30000)"),
     },
     async ({ command, max_tokens, timeout_ms }) => {
-      const cap = max_tokens ?? 2000;
+      const policyDecision = engine.checkCommandPolicy(command);
+      if (!policyDecision.allowed) {
+        engine.recordAudit({
+          action: "mcp:exec",
+          target: command,
+          decision: "deny",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[ctxguard sandbox blocked] ${policyDecision.reason ?? command}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const cap = max_tokens ?? engine.policy.default_max_tokens ?? 2000;
       const timeout = timeout_ms ?? 30000;
 
       const execResult = await new Promise<{ code: number; stdout: string; stderr: string }>(
@@ -131,7 +198,15 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
 
       const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join("\n");
       const compacted = await engine.compactLog(combined, cap, `mcp:exec:${command}`);
-      const text = `exit_code=${execResult.code}\n${compacted.output}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%)]`;
+      engine.recordAudit({
+        action: "mcp:exec",
+        target: command,
+        decision: "allow",
+        redactions_count: compacted.redactions_count ?? 0,
+        raw_tokens: compacted.raw_tokens,
+        kept_tokens: compacted.kept_tokens,
+      });
+      const text = `exit_code=${execResult.code}\n${compacted.output}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%) redacted=${compacted.redactions_count ?? 0}]`;
 
       return {
         content: [{ type: "text", text }],
@@ -172,12 +247,25 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
 
   server.tool(
     "ctx_stats",
-    "Return cumulative token savings, reduction percentage, and session cache hits.",
+    "Return cumulative token savings, reduction percentage, estimated USD saved, redactions, and session cache hits.",
     {},
     async () => {
       const summary = engine.metrics.summarize(15);
       return {
         content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_verify_audit",
+    "Verify cryptographic HMAC-SHA256 hash-chain integrity of .ctxguard/audit.jsonl.",
+    {},
+    async () => {
+      const verification = engine.audit.verify();
+      return {
+        content: [{ type: "text", text: JSON.stringify(verification, null, 2) }],
+        isError: !verification.valid,
       };
     },
   );

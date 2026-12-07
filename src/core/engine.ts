@@ -4,7 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { SavingsMetricsStore } from "../telemetry/metrics.js";
+import { HmacAuditLedger } from "../security/audit.js";
+import {
+  type CtxGuardPolicy,
+  type PolicyDecision,
+  evaluateCommandPolicy,
+  evaluatePathPolicy,
+  loadWorkspacePolicy,
+} from "../security/policy.js";
+import { SavingsMetricsStore, estimateUsdSaved } from "../telemetry/metrics.js";
 import type { CompactOptions, OptimizeResult, ReadFileOptions } from "../types.js";
 import { FallbackEngine } from "./ts-fallback.js";
 
@@ -125,6 +133,8 @@ export class CtxGuardEngine {
   private readonly fallback = new FallbackEngine();
   private readonly worker: RustRpcWorker | null;
   public readonly metrics: SavingsMetricsStore;
+  public readonly audit: HmacAuditLedger;
+  public policy: CtxGuardPolicy;
 
   constructor(
     private readonly workspaceDir = process.cwd(),
@@ -133,6 +143,43 @@ export class CtxGuardEngine {
     const bin = disableRust ? null : findRustCoreBinary(workspaceDir);
     this.worker = bin ? new RustRpcWorker(bin) : null;
     this.metrics = new SavingsMetricsStore(workspaceDir);
+    this.audit = new HmacAuditLedger(workspaceDir);
+    this.policy = loadWorkspacePolicy(workspaceDir);
+  }
+
+  reloadPolicy(): CtxGuardPolicy {
+    this.policy = loadWorkspacePolicy(this.workspaceDir);
+    return this.policy;
+  }
+
+  checkPathPolicy(targetPath: string): PolicyDecision {
+    return evaluatePathPolicy(this.workspaceDir, targetPath, this.policy);
+  }
+
+  checkCommandPolicy(command: string): PolicyDecision {
+    return evaluateCommandPolicy(command, this.policy);
+  }
+
+  recordAudit(input: {
+    actor?: string;
+    session_id?: string;
+    action: string;
+    target: string;
+    decision: "allow" | "deny";
+    redactions_count?: number;
+    raw_tokens?: number;
+    kept_tokens?: number;
+  }): void {
+    this.audit.append({
+      actor: input.actor,
+      session_id: input.session_id,
+      action: input.action,
+      target: input.target,
+      decision: input.decision,
+      redactions_count: input.redactions_count ?? 0,
+      raw_tokens: input.raw_tokens ?? 0,
+      kept_tokens: input.kept_tokens ?? 0,
+    });
   }
 
   get activeBackend(): "rust" | "ts-fallback" {
@@ -165,7 +212,7 @@ export class CtxGuardEngine {
       result = this.fallback.readFile(filePath, content, options);
     }
 
-    this.record(recordCommand, result);
+    this.record(recordCommand, result, options.userId);
     return result;
   }
 
@@ -173,6 +220,7 @@ export class CtxGuardEngine {
     raw: string,
     maxTokens?: number,
     recordCommand = "log",
+    userId?: string,
   ): Promise<OptimizeResult> {
     let result: OptimizeResult;
     if (this.worker) {
@@ -189,11 +237,16 @@ export class CtxGuardEngine {
       result = this.fallback.compactLog(raw, maxTokens);
     }
 
-    this.record(recordCommand, result);
+    this.record(recordCommand, result, userId);
     return result;
   }
 
-  async foldJson(raw: string, maxTokens?: number, recordCommand = "json"): Promise<OptimizeResult> {
+  async foldJson(
+    raw: string,
+    maxTokens?: number,
+    recordCommand = "json",
+    userId?: string,
+  ): Promise<OptimizeResult> {
     let result: OptimizeResult;
     if (this.worker) {
       try {
@@ -209,42 +262,45 @@ export class CtxGuardEngine {
       result = this.fallback.foldJson(raw, maxTokens);
     }
 
-    this.record(recordCommand, result);
+    this.record(recordCommand, result, userId);
     return result;
   }
 
   async compactAuto(raw: string, options: CompactOptions = {}): Promise<OptimizeResult> {
     const mode = options.mode ?? "auto";
     if (mode === "json") {
-      return this.foldJson(raw, options.maxTokens, "compact:json");
+      return this.foldJson(raw, options.maxTokens, "compact:json", options.userId);
     }
     if (mode === "code") {
       return this.readFile(
         options.filenameHint ?? "snippet.ts",
         raw,
-        { maxTokens: options.maxTokens },
+        { maxTokens: options.maxTokens, userId: options.userId },
         "compact:code",
       );
     }
     if (mode === "log") {
-      return this.compactLog(raw, options.maxTokens, "compact:log");
+      return this.compactLog(raw, options.maxTokens, "compact:log", options.userId);
     }
 
     const trimmed = raw.trimStart();
     if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
       try {
         JSON.parse(raw);
-        return this.foldJson(raw, options.maxTokens, "compact:json");
+        return this.foldJson(raw, options.maxTokens, "compact:json", options.userId);
       } catch {
         // Fall through to log compaction.
       }
     }
-    return this.compactLog(raw, options.maxTokens, "compact:log");
+    return this.compactLog(raw, options.maxTokens, "compact:log", options.userId);
   }
 
-  private record(command: string, result: OptimizeResult): void {
+  private record(command: string, result: OptimizeResult, userId?: string): void {
+    const usdSaved = estimateUsdSaved(result.saved_tokens, this.policy.price_per_million_input_usd);
     this.metrics.record({
       timestamp: new Date().toISOString(),
+      user_id:
+        userId ?? process.env.CTXGUARD_USER ?? process.env.USER ?? process.env.USERNAME ?? "local",
       command,
       mode: result.mode,
       backend: result.backend ?? this.activeBackend,
@@ -253,6 +309,8 @@ export class CtxGuardEngine {
       saved_tokens: result.saved_tokens,
       reduction_pct: result.reduction_pct,
       cache_hit: result.cache_hit,
+      redactions_count: result.redactions_count ?? 0,
+      estimated_usd_saved: usdSaved,
     });
   }
 

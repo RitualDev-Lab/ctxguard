@@ -5,11 +5,13 @@ import path from "node:path";
 import { CtxGuardEngine } from "./core/engine.js";
 import { installIntegrations, processClaudeHook } from "./hooks/claude.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
+import { startLlmProxy } from "./proxy/llm-proxy.js";
+import { generateSkillMarkdown } from "./skill/generator.js";
 
 const VERSION = "0.1.0";
 
 const HELP_TEXT = `
-⚡ ctxguard — Context Optimization Gateway for Coding Agents
+⚡ ctxguard — Enterprise Context Optimization & Prompt-Cache Gateway
 Version: ${VERSION}
 
 USAGE:
@@ -20,17 +22,29 @@ COMMANDS:
   read <file> [opts]        Output AST skeleton, targeted line span, or SHA-256 session diff
   compact [opts]            Read stdin and emit noise-stripped, deduplicated, budgeted output
   mcp                       Start stdio MCP Context Proxy server (ctx_read_file, ctx_exec, ...)
+  proxy [opts]              Start HTTP LLM Reverse Proxy + live /dashboard + /metrics
+  dashboard [opts]          Start standalone live web telemetry dashboard (/dashboard)
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
-  init [opts]               Install Claude Code settings.json hooks, .mcp.json, and SKILL.md
-  stats                     Show cumulative token savings & cache-hit analytics
+  skill [opts]              Generate repo-tailored SKILL.md for coding agents
+  audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
+  policy check <target>     Evaluate ctxguard.toml sandbox policy against path or command
+  init [opts]               Install Claude Code settings.json hooks, .mcp.json, SKILL.md & policy
+  stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
 OPTIONS:
   --max-tokens <n>          Maximum output token budget
   --session <id>            Session identifier for SHA-256 diff cache (default: default)
+  --user <id>               User attribution ID for multi-user telemetry
   --start <line>            1-based start line for 'read'
   --end <line>              1-based end line for 'read'
   --full                    Bypass AST skeleton on first read
   --mode <auto|log|json|code> Compaction mode for 'compact' (default: auto)
+  --port <n>                HTTP port for proxy / dashboard (default: 4870)
+  --host <addr>             HTTP bind host (default: 127.0.0.1)
+  --upstream <url>          Upstream LLM API base URL (default: https://api.anthropic.com)
+  --type <path|command>     Target type for 'policy check' (default: path)
+  --write                   Write generated SKILL.md to disk in 'skill' command
+  --policy                  Write starter ctxguard.toml policy file during 'init'
   --claude-global           Install hook into ~/.claude/settings.json during 'init'
   --json                    Machine-readable JSON output
   --stats                   Print savings metrics summary to stderr after wrap/read
@@ -78,6 +92,13 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
   }
 
   const fullCmd = cmdArgs.join(" ");
+  const policyDecision = engine.checkCommandPolicy(fullCmd);
+  if (!policyDecision.allowed) {
+    engine.recordAudit({ action: "cli:wrap", target: fullCmd, decision: "deny" });
+    console.error(`[ctxguard sandbox blocked] ${policyDecision.reason ?? fullCmd}`);
+    return 1;
+  }
+
   const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(fullCmd, {
       cwd: process.cwd(),
@@ -96,7 +117,21 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
   });
 
   const combined = [result.stdout, result.stderr].filter(Boolean).join("\n");
-  const optimized = await engine.compactLog(combined, maxTokens, `wrap:${cmdArgs[0]}`);
+  const optimized = await engine.compactLog(
+    combined,
+    maxTokens,
+    `wrap:${cmdArgs[0]}`,
+    getFlagValue(flagSlice, "--user"),
+  );
+  engine.recordAudit({
+    actor: getFlagValue(flagSlice, "--user"),
+    action: "cli:wrap",
+    target: fullCmd,
+    decision: "allow",
+    redactions_count: optimized.redactions_count ?? 0,
+    raw_tokens: optimized.raw_tokens,
+    kept_tokens: optimized.kept_tokens,
+  });
   if (optimized.output.length > 0) {
     process.stdout.write(`${optimized.output}\n`);
   }
@@ -136,6 +171,12 @@ async function main(): Promise<void> {
           console.error("Usage: ctxguard read <file> [--start N --end M --max-tokens N --full]");
           process.exit(1);
         }
+        const pathDecision = engine.checkPathPolicy(filePath);
+        if (!pathDecision.allowed) {
+          engine.recordAudit({ action: "cli:read", target: filePath, decision: "deny" });
+          console.error(`[ctxguard policy denied] ${pathDecision.reason ?? filePath}`);
+          process.exit(1);
+        }
         const absPath = path.resolve(process.cwd(), filePath);
         const content = fs.readFileSync(absPath, "utf-8");
         const res = await engine.readFile(
@@ -143,6 +184,7 @@ async function main(): Promise<void> {
           content,
           {
             sessionId: getFlagValue(args, "--session") ?? "cli",
+            userId: getFlagValue(args, "--user"),
             startLine: getNumFlag(args, "--start"),
             endLine: getNumFlag(args, "--end"),
             maxTokens: getNumFlag(args, "--max-tokens"),
@@ -150,13 +192,23 @@ async function main(): Promise<void> {
           },
           `read:${filePath}`,
         );
+        engine.recordAudit({
+          actor: getFlagValue(args, "--user"),
+          session_id: getFlagValue(args, "--session") ?? "cli",
+          action: "cli:read",
+          target: filePath,
+          decision: "allow",
+          redactions_count: res.redactions_count ?? 0,
+          raw_tokens: res.raw_tokens,
+          kept_tokens: res.kept_tokens,
+        });
         if (args.includes("--json")) {
           console.log(JSON.stringify(res, null, 2));
         } else {
           console.log(res.output);
           if (args.includes("--stats")) {
             console.error(
-              `[ctxguard] mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%)`,
+              `[ctxguard] mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%) redacted=${res.redactions_count ?? 0}`,
             );
           }
         }
@@ -197,6 +249,83 @@ async function main(): Promise<void> {
         }
         break;
       }
+      case "proxy":
+      case "dashboard": {
+        const running = await startLlmProxy({
+          port: getNumFlag(args, "--port") ?? 4870,
+          host: getFlagValue(args, "--host") ?? "127.0.0.1",
+          upstreamUrl: getFlagValue(args, "--upstream"),
+          workspaceDir: process.cwd(),
+          engine,
+        });
+        console.log(`⚡ ctxguard HTTP proxy listening at ${running.url}`);
+        console.log(`   Dashboard: ${running.url}/dashboard`);
+        console.log(`   Prometheus: ${running.url}/metrics`);
+        await new Promise<void>((resolve) => {
+          const shutdown = () => {
+            void running.close().finally(() => resolve());
+          };
+          process.once("SIGINT", shutdown);
+          process.once("SIGTERM", shutdown);
+        });
+        break;
+      }
+      case "skill": {
+        const md = generateSkillMarkdown(process.cwd());
+        if (args.includes("--write")) {
+          const outFile = path.resolve(process.cwd(), getFlagValue(args, "--out") ?? "SKILL.md");
+          fs.writeFileSync(outFile, md, "utf-8");
+          console.log(`Wrote ${outFile}`);
+        } else {
+          console.log(md);
+        }
+        break;
+      }
+      case "audit": {
+        const sub = args[1];
+        if (sub !== "verify") {
+          console.error("Usage: ctxguard audit verify [--json]");
+          process.exit(1);
+        }
+        const verification = engine.audit.verify();
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(verification, null, 2));
+        } else if (verification.valid) {
+          console.log(`HMAC audit ledger valid (${verification.total_entries} entries)`);
+        } else {
+          console.error(
+            `HMAC audit ledger INVALID (entries=${verification.total_entries}): ${verification.reason}`,
+          );
+        }
+        if (!verification.valid) process.exit(1);
+        break;
+      }
+      case "policy": {
+        const sub = args[1];
+        const target = args[2];
+        if (sub !== "check" || !target) {
+          console.error(
+            "Usage: ctxguard policy check <path-or-cmd> [--type path|command] [--json]",
+          );
+          process.exit(1);
+        }
+        const checkType = getFlagValue(args, "--type") ?? "path";
+        const decision =
+          checkType === "command"
+            ? engine.checkCommandPolicy(target)
+            : engine.checkPathPolicy(target);
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(decision, null, 2));
+        } else {
+          console.log(
+            decision.allowed
+              ? `ALLOW (${target})`
+              : `DENY (${decision.rule ?? "policy"}): ${decision.reason ?? target}`,
+          );
+        }
+        if (!decision.allowed) process.exit(1);
+        break;
+      }
       case "init": {
         const useGlobal = args.includes("--claude-global");
         const created = installIntegrations(process.cwd(), {
@@ -204,6 +333,7 @@ async function main(): Promise<void> {
           claudeLocal: !useGlobal,
           mcpConfig: true,
           skill: true,
+          policy: args.includes("--policy"),
         });
         if (args.includes("--json")) {
           console.log(JSON.stringify({ installed: created }, null, 2));
@@ -221,7 +351,7 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(summary, null, 2));
         } else {
           console.log(
-            `ctxguard stats: events=${summary.total_events} raw=${summary.total_raw_tokens} kept=${summary.total_kept_tokens} saved=${summary.total_saved_tokens} (${summary.overall_reduction_pct}% saved) cache_hits=${summary.cache_hits}`,
+            `ctxguard stats: events=${summary.total_events} raw=${summary.total_raw_tokens} kept=${summary.total_kept_tokens} saved=${summary.total_saved_tokens} (${summary.overall_reduction_pct}% saved) usd_saved=$${summary.estimated_usd_saved.toFixed(4)} redactions=${summary.total_redactions} cache_hits=${summary.cache_hits}`,
           );
         }
         break;

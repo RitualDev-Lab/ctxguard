@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
+import { SAMPLE_CTXGUARD_TOML } from "../security/policy.js";
+import { generateSkillMarkdown } from "../skill/generator.js";
 
 export interface ClaudeHookPayload {
   hook_event_name?: string;
@@ -52,6 +54,23 @@ export async function processClaudeHook(
 
   if (eventName === "PreToolUse" && toolName === "Bash") {
     const cmd = typeof input.command === "string" ? input.command : "";
+    const cmdDecision = engine.checkCommandPolicy(cmd);
+    if (!cmdDecision.allowed) {
+      engine.recordAudit({
+        session_id: payload.session_id,
+        action: "hook:pre:bash",
+        target: cmd,
+        decision: "deny",
+      });
+      return {
+        continue: false,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          additionalContext: cmdDecision.reason ?? "Blocked by ctxguard sandbox policy",
+        },
+      };
+    }
     if (shouldWrapBashCommand(cmd)) {
       return {
         hookSpecificOutput: {
@@ -63,6 +82,30 @@ export async function processClaudeHook(
           },
         },
       };
+    }
+    return {};
+  }
+
+  if (eventName === "PreToolUse" && toolName === "Read") {
+    const filePath = typeof input.file_path === "string" ? input.file_path : "";
+    if (filePath) {
+      const pathDecision = engine.checkPathPolicy(filePath);
+      if (!pathDecision.allowed) {
+        engine.recordAudit({
+          session_id: payload.session_id,
+          action: "hook:pre:read",
+          target: filePath,
+          decision: "deny",
+        });
+        return {
+          continue: false,
+          hookSpecificOutput: {
+            hookEventName: "PreToolUse",
+            permissionDecision: "deny",
+            additionalContext: pathDecision.reason ?? "Blocked by ctxguard sandbox policy",
+          },
+        };
+      }
     }
     return {};
   }
@@ -114,6 +157,7 @@ export interface InstallOptions {
   claudeLocal?: boolean;
   mcpConfig?: boolean;
   skill?: boolean;
+  policy?: boolean;
 }
 
 /**
@@ -195,8 +239,16 @@ export function installIntegrations(
   if (options.skill) {
     const skillPath = path.join(workspaceDir, "SKILL.md");
     if (!fs.existsSync(skillPath)) {
-      fs.writeFileSync(skillPath, DEFAULT_SKILL_MD, "utf-8");
+      fs.writeFileSync(skillPath, generateSkillMarkdown(workspaceDir), "utf-8");
       updatedFiles.push(skillPath);
+    }
+  }
+
+  if (options.policy) {
+    const policyPath = path.join(workspaceDir, "ctxguard.toml");
+    if (!fs.existsSync(policyPath)) {
+      fs.writeFileSync(policyPath, SAMPLE_CTXGUARD_TOML, "utf-8");
+      updatedFiles.push(policyPath);
     }
   }
 

@@ -1,9 +1,21 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { SavingsEvent, StatsSummary } from "../types.js";
+import type { SavingsEvent, StatsSummary, UserSavingsBreakdown } from "../types.js";
 
 const DEFAULT_DIR = ".ctxguard";
 const METRICS_FILE = "metrics.jsonl";
+
+export function estimateUsdSaved(
+  savedTokens: number,
+  pricePerMillionUsd = 3.0,
+  turnsMultiplier = 5,
+): number {
+  if (savedTokens <= 0 || pricePerMillionUsd <= 0) return 0;
+  // Saved tokens avoid both initial input cost and repeated cache-read billing across turns.
+  const effectiveTokens = savedTokens * Math.max(1, turnsMultiplier * 0.2);
+  const usd = (effectiveTokens / 1_000_000) * pricePerMillionUsd;
+  return Math.round(usd * 1_000_000) / 1_000_000;
+}
 
 export class SavingsMetricsStore {
   private readonly filePath: string;
@@ -30,6 +42,9 @@ export class SavingsMetricsStore {
         total_saved_tokens: 0,
         overall_reduction_pct: 0,
         cache_hits: 0,
+        total_redactions: 0,
+        estimated_usd_saved: 0,
+        by_user: [],
         recent: [],
       };
     }
@@ -40,19 +55,45 @@ export class SavingsMetricsStore {
       .filter((l) => l.trim().length > 0);
 
     const events: SavingsEvent[] = [];
+    const userMap = new Map<string, UserSavingsBreakdown>();
     let raw = 0;
     let kept = 0;
     let saved = 0;
     let hits = 0;
+    let redactions = 0;
+    let usdTotal = 0;
 
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line) as SavingsEvent;
         events.push(parsed);
-        raw += parsed.raw_tokens || 0;
-        kept += parsed.kept_tokens || 0;
-        saved += parsed.saved_tokens || 0;
+        const evRaw = parsed.raw_tokens || 0;
+        const evKept = parsed.kept_tokens || 0;
+        const evSaved = parsed.saved_tokens || 0;
+        const evUsd = parsed.estimated_usd_saved ?? estimateUsdSaved(evSaved);
+
+        raw += evRaw;
+        kept += evKept;
+        saved += evSaved;
+        usdTotal += evUsd;
         if (parsed.cache_hit) hits += 1;
+        redactions += parsed.redactions_count || 0;
+
+        const uid = parsed.user_id ?? "local";
+        const u = userMap.get(uid) ?? {
+          user_id: uid,
+          events: 0,
+          raw_tokens: 0,
+          kept_tokens: 0,
+          saved_tokens: 0,
+          estimated_usd_saved: 0,
+        };
+        u.events += 1;
+        u.raw_tokens += evRaw;
+        u.kept_tokens += evKept;
+        u.saved_tokens += evSaved;
+        u.estimated_usd_saved = Math.round((u.estimated_usd_saved + evUsd) * 1_000_000) / 1_000_000;
+        userMap.set(uid, u);
       } catch {
         // Skip malformed lines cleanly.
       }
@@ -66,6 +107,9 @@ export class SavingsMetricsStore {
       total_saved_tokens: saved,
       overall_reduction_pct: overall,
       cache_hits: hits,
+      total_redactions: redactions,
+      estimated_usd_saved: Math.round(usdTotal * 1_000_000) / 1_000_000,
+      by_user: Array.from(userMap.values()),
       recent: events.slice(-limit),
     };
   }

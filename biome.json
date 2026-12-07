@@ -16,6 +16,6 @@
     "lineWidth": 100
   },
   "files": {
-    "ignore": ["dist", "node_modules", "target", ".ctxguard"]
+    "ignore": ["dist", "vscode-extension/dist", "node_modules", "target", ".ctxguard", "sdks"]
   }
 }
