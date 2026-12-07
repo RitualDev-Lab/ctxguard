@@ -1,6 +1,11 @@
+use ctxguard_core::audit::{verify_chain, AuditEntry};
+use ctxguard_core::policy::{
+    evaluate_command_policy, evaluate_path_policy, load_policy_toml, CtxGuardPolicy,
+};
 use ctxguard_core::ContextEngine;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -41,6 +46,21 @@ enum RpcRequest {
         turn: Option<usize>,
         #[serde(default)]
         adaptive_budget: bool,
+    },
+    CheckPolicy {
+        id: serde_json::Value,
+        kind: String,
+        target: String,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        policy_toml: Option<String>,
+    },
+    VerifyAudit {
+        id: serde_json::Value,
+        entries: Vec<AuditEntry>,
+        #[serde(default)]
+        secret: Option<String>,
     },
     Health {
         id: serde_json::Value,
@@ -162,6 +182,53 @@ fn main() {
                     turn,
                     adaptive_budget,
                 );
+                let resp = RpcResponse {
+                    id,
+                    ok: true,
+                    result: res,
+                };
+                let _ = serde_json::to_writer(&mut out, &resp);
+                let _ = writeln!(out);
+            }
+            Ok(RpcRequest::CheckPolicy {
+                id,
+                kind,
+                target,
+                workspace,
+                policy_toml,
+            }) => {
+                let ws_root = workspace.as_deref().unwrap_or(".");
+                let policy = if let Some(raw_toml) = policy_toml {
+                    load_policy_toml(&raw_toml)
+                } else {
+                    let candidates = [
+                        Path::new(ws_root).join("ctxguard.toml"),
+                        Path::new(ws_root).join(".ctxguard/policy.toml"),
+                    ];
+                    candidates
+                        .iter()
+                        .find_map(|p| std::fs::read_to_string(p).ok())
+                        .map(|s| load_policy_toml(&s))
+                        .unwrap_or_else(CtxGuardPolicy::default)
+                };
+                let decision = if kind == "command" {
+                    evaluate_command_policy(&target, &policy)
+                } else {
+                    evaluate_path_policy(Path::new(ws_root), &target, &policy)
+                };
+                let resp = RpcResponse {
+                    id,
+                    ok: true,
+                    result: decision,
+                };
+                let _ = serde_json::to_writer(&mut out, &resp);
+                let _ = writeln!(out);
+            }
+            Ok(RpcRequest::VerifyAudit { id, entries, secret }) => {
+                let sec = secret
+                    .or_else(|| std::env::var("CTXGUARD_AUDIT_SECRET").ok())
+                    .unwrap_or_else(|| "ctxguard-local-dev-hmac-key".to_string());
+                let res = verify_chain(sec.as_bytes(), &entries);
                 let resp = RpcResponse {
                     id,
                     ok: true,

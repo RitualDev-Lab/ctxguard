@@ -2,6 +2,7 @@ pub mod ast;
 pub mod audit;
 pub mod diagnostics;
 pub mod diff_cache;
+pub mod dlp;
 pub mod json_fold;
 pub mod log_compact;
 pub mod policy;
@@ -16,6 +17,7 @@ use diagnostics::{
     group_compiler_diagnostics, looks_like_diagnostics, looks_like_git_diff, slice_semantic_git_diff,
 };
 use diff_cache::{DiffCacheOutcome, SessionDiffCache};
+use dlp::inspect_and_sanitize_prompt_injection;
 use json_fold::{fold_json_str, JsonFoldOptions};
 use log_compact::{compact_log, LogCompactionOptions};
 use redact::redact_secrets;
@@ -290,13 +292,14 @@ impl ContextEngine {
         let (effective_cap, resolved_turn) =
             self.resolve_budget(session_id, max_tokens, turn, adaptive);
         let red = redact_secrets(raw);
-        let (compacted, mode) = if looks_like_git_diff(&red.text) {
-            (slice_semantic_git_diff(&red.text), "semantic_diff")
-        } else if looks_like_diagnostics(&red.text) {
-            (group_compiler_diagnostics(&red.text), "diagnostics_group")
+        let fw = inspect_and_sanitize_prompt_injection(&red.text);
+        let (compacted, mode) = if looks_like_git_diff(&fw.text) {
+            (slice_semantic_git_diff(&fw.text), "semantic_diff")
+        } else if looks_like_diagnostics(&fw.text) {
+            (group_compiler_diagnostics(&fw.text), "diagnostics_group")
         } else {
             (
-                compact_log(&red.text, &LogCompactionOptions::default()),
+                compact_log(&fw.text, &LogCompactionOptions::default()),
                 "log_compact",
             )
         };

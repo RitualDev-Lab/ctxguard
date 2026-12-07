@@ -1,3 +1,4 @@
+use crate::dlp::shannon_entropy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -65,11 +66,25 @@ fn secret_rules() -> &'static [SecretRule] {
                     .expect("db uri regex"),
                 replacement: "${1}://${2}:[REDACTED:DB_PASSWORD]@",
             },
+            SecretRule {
+                kind: "jwt_token",
+                regex: Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+                    .expect("jwt regex"),
+                replacement: "[REDACTED:JWT_TOKEN]",
+            },
         ]
     })
 }
 
-/// Redact secrets before any content enters LLM prompt caches or disk artifacts.
+fn assigned_secret_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(secret|token|api[_-]?key|auth[_-]?key|password|passwd|credential)\s*[:=]\s*['"]?([A-Za-z0-9+/_=-]{20,})['"]?"#)
+            .expect("assigned secret regex")
+    })
+}
+
+/// Redact secrets (regex + JWT + high-entropy credentials) before any content enters LLM prompt caches or disk artifacts.
 pub fn redact_secrets(input: &str) -> RedactionReport {
     let mut current = input.to_string();
     let mut total_count = 0usize;
@@ -81,6 +96,30 @@ pub fn redact_secrets(input: &str) -> RedactionReport {
             total_count += matches;
             kinds.push(rule.kind.to_string());
             current = rule.regex.replace_all(&current, rule.replacement).into_owned();
+        }
+    }
+
+    let mut entropy_replacements: Vec<String> = Vec::new();
+    for cap in assigned_secret_regex().captures_iter(&current) {
+        if let Some(val_match) = cap.get(2) {
+            let val = val_match.as_str();
+            if !val.starts_with("[REDACTED:") && shannon_entropy(val) >= 3.5 {
+                let has_upper = val.chars().any(|c| c.is_ascii_uppercase());
+                let has_lower = val.chars().any(|c| c.is_ascii_lowercase());
+                let has_digit = val.chars().any(|c| c.is_ascii_digit());
+                if (has_upper && has_lower) || ((has_upper || has_lower) && has_digit) {
+                    entropy_replacements.push(val.to_string());
+                }
+            }
+        }
+    }
+    for secret_val in entropy_replacements {
+        if current.contains(&secret_val) {
+            current = current.replace(&secret_val, "[REDACTED:HIGH_ENTROPY_SECRET]");
+            total_count += 1;
+            if !kinds.iter().any(|k| k == "high_entropy_secret") {
+                kinds.push("high_entropy_secret".to_string());
+            }
         }
     }
 

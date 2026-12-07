@@ -3,6 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { CtxGuardEngine } from "../core/engine.js";
 import { compactLogText, estimateTokens, foldJsonText } from "../core/ts-fallback.js";
+import { inspectAndSanitizePromptInjection } from "../security/dlp.js";
 import { redactSecrets } from "../security/redact.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
@@ -25,6 +26,8 @@ export interface PrefixAlignStats {
   oversized_images: number;
   tombstoned_blocks: number;
   history_tokens_reclaimed: number;
+  firewall_triggers: number;
+  zero_width_stripped: number;
   system_hash: string;
   tools_hash: string;
 }
@@ -78,8 +81,14 @@ function sha256Short(val: unknown): string {
 function processTextWithSecurity(
   text: string,
   enableRedact: boolean,
-  foldOversized: boolean,
-  counters: { redactions: number; types: Set<string>; folded: number },
+  isToolOutput: boolean,
+  counters: {
+    redactions: number;
+    types: Set<string>;
+    folded: number;
+    firewallTriggers: number;
+    zeroWidthStripped: number;
+  },
 ): string {
   let current = text;
   if (enableRedact) {
@@ -88,9 +97,15 @@ function processTextWithSecurity(
     for (const t of rep.redacted_types) counters.types.add(t);
     current = rep.text;
   }
-  if (foldOversized && current.length > FOLD_THRESHOLD_CHARS) {
-    current = foldOversizedText(current);
-    counters.folded += 1;
+  if (isToolOutput) {
+    const fw = inspectAndSanitizePromptInjection(current);
+    counters.zeroWidthStripped += fw.zero_width_stripped;
+    if (fw.injection_detected) counters.firewallTriggers += 1;
+    current = fw.text;
+    if (current.length > FOLD_THRESHOLD_CHARS) {
+      current = foldOversizedText(current);
+      counters.folded += 1;
+    }
   }
   return current;
 }
@@ -146,7 +161,13 @@ export function alignPromptPayload(
   const rawTokens = estimateTokens(rawSerialized);
 
   const cloned = structuredClone(inputBody);
-  const counters = { redactions: 0, types: new Set<string>(), folded: 0 };
+  const counters = {
+    redactions: 0,
+    types: new Set<string>(),
+    folded: 0,
+    firewallTriggers: 0,
+    zeroWidthStripped: 0,
+  };
   const visionCounters: VisionGuardCounters = {
     images_scanned: 0,
     images_deduped: 0,
@@ -281,6 +302,8 @@ export function alignPromptPayload(
       oversized_images: visionCounters.oversized_images,
       tombstoned_blocks: historyTombstoned,
       history_tokens_reclaimed: historyReclaimed,
+      firewall_triggers: counters.firewallTriggers,
+      zero_width_stripped: counters.zeroWidthStripped,
       system_hash: sha256Short(cloned.system),
       tools_hash: sha256Short(cloned.tools),
     },

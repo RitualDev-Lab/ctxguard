@@ -3,6 +3,7 @@ import path from "node:path";
 import { groupCompilerDiagnostics, looksLikeDiagnostics } from "../payload/diagnostics.js";
 import { looksLikeGitDiff, sliceSemanticGitDiff } from "../payload/git-diff.js";
 import { foldStructuredProtocol } from "../payload/schema-fold.js";
+import { inspectAndSanitizePromptInjection } from "../security/dlp.js";
 import { type RedactionReport, redactSecrets } from "../security/redact.js";
 import type { OptimizeResult, ReadFileOptions } from "../types.js";
 
@@ -110,15 +111,17 @@ export function compactLogText(
   workspaceDir?: string,
 ): OptimizeResult {
   const redaction = redactSecrets(raw);
+  const firewall = inspectAndSanitizePromptInjection(redaction.text);
+  const cleanText = firewall.text;
 
-  if (looksLikeGitDiff(redaction.text)) {
-    let diffOut = sliceSemanticGitDiff(redaction.text, workspaceDir);
+  if (looksLikeGitDiff(cleanText)) {
+    let diffOut = sliceSemanticGitDiff(cleanText, workspaceDir);
     if (maxTokens) diffOut = enforceTokenBudget(diffOut, maxTokens).text;
     return buildResult(raw, diffOut, "semantic_diff", false, redaction);
   }
 
-  if (looksLikeDiagnostics(redaction.text)) {
-    let diagOut = groupCompilerDiagnostics(redaction.text);
+  if (looksLikeDiagnostics(cleanText)) {
+    let diagOut = groupCompilerDiagnostics(cleanText);
     if (maxTokens) diagOut = enforceTokenBudget(diagOut, maxTokens).text;
     return buildResult(raw, diagOut, "diagnostics_group", false, redaction);
   }
@@ -126,7 +129,7 @@ export function compactLogText(
   const cleaned: string[] = [];
   let noiseDropped = 0;
 
-  for (const line of redaction.text.split(/\r?\n/)) {
+  for (const line of cleanText.split(/\r?\n/)) {
     const afterCr = line.split("\r").pop() ?? line;
     const stripped = afterCr.replace(ANSI_REGEX, "").trimEnd();
     if (isDisposableNoise(stripped)) {

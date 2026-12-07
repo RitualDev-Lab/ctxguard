@@ -212,10 +212,12 @@ export function createCtxGuardMcpServer(
 
       const cap = max_tokens ?? engine.policy.default_max_tokens ?? 2000;
       const timeout = timeout_ms ?? 30000;
+      // Strictly local re-hydration of <<CTX_SECRET_N>> placeholders inside child shell execution.
+      const localCommand = engine.vault.rehydrateForExec(command, sid).text;
 
       const execResult = await new Promise<{ code: number; stdout: string; stderr: string }>(
         (resolve) => {
-          const child = spawn(command, {
+          const child = spawn(localCommand, {
             cwd: workspaceDir,
             shell: true,
             stdio: ["ignore", "pipe", "pipe"],
