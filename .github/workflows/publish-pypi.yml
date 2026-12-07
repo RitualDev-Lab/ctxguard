@@ -1,0 +1,47 @@
+name: Publish Python SDK to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Unit Tests & Build Distributions
+        working-directory: sdks/python
+        run: |
+          python -B -m unittest discover -s tests -v
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Check PyPI Credentials
+        id: check
+        env:
+          PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "${PYPI_API_TOKEN}" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "PYPI_API_TOKEN not configured; relying on Trusted Publishing or manual skip."
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish ctxguard to PyPI
+        if: steps.check.outputs.has_token == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: sdks/python/dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

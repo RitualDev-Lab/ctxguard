@@ -1,0 +1,43 @@
+{
+  "name": "vscode-ctxguard",
+  "displayName": "ctxguard Context Telemetry",
+  "description": "Live token savings, USD saved, secret redactions, KV cache hits, and HMAC audit integrity view for ctxguard.",
+  "version": "0.1.0",
+  "publisher": "ritualdev-lab",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/RitualDev-Lab/ctxguard.git"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other", "Visualization"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ctxguard.showDashboard",
+        "title": "ctxguard: Show Live Telemetry Dashboard"
+      },
+      {
+        "command": "ctxguard.refreshTelemetry",
+        "title": "ctxguard: Refresh Token Savings"
+      },
+      {
+        "command": "ctxguard.verifyAudit",
+        "title": "ctxguard: Verify HMAC Audit Ledger"
+      }
+    ]
+  },
+  "scripts": {
+    "build": "tsc -p ./",
+    "typecheck": "tsc --noEmit -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.7.2"
+  }
+}
