@@ -20,7 +20,14 @@ import { installIntegrations, processClaudeHook } from "./hooks/claude.js";
 import { PersistentSemanticIndex } from "./index/semantic-index.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
+import {
+  type SignedPolicyBundle,
+  applySignedPolicyBundle,
+  fetchAndApplyPolicyBundle,
+} from "./security/policy-bundle.js";
+import { optimizePolicyFromLogs } from "./security/tuner.js";
 import { generateSkillMarkdown } from "./skill/generator.js";
+import { type SiemVendor, shipAuditToSiem } from "./telemetry/siem.js";
 
 const VERSION = "0.1.0";
 
@@ -46,7 +53,10 @@ COMMANDS:
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
   skill [opts]              Generate repo-tailored SKILL.md for coding agents
   audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
+  audit ship <v> <url>      Stream audit records to SIEM (datadog | splunk | loki)
   policy check <target>     Evaluate ctxguard.toml sandbox policy against path or command
+  policy optimize [--apply] Tune compression rules from audit/metrics logs
+  policy sync <src>         Verify and apply signed remote ctxguard.toml policy bundle
   init [opts]               Install Claude Code settings.json hooks, .mcp.json, SKILL.md & policy
   stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
@@ -147,8 +157,9 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
     return 1;
   }
 
+  const localCmd = engine.vault.rehydrateForExec(fullCmd, sessionId).text;
   const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
-    const child = spawn(fullCmd, {
+    const child = spawn(localCmd, {
       cwd: process.cwd(),
       shell: true,
       stdio: ["inherit", "pipe", "pipe"],
@@ -441,8 +452,34 @@ async function main(): Promise<void> {
       }
       case "audit": {
         const sub = args[1];
+        if (sub === "ship") {
+          const vendor = (args[2] ?? "datadog") as SiemVendor;
+          const endpoint = args[3];
+          if (!endpoint) {
+            console.error(
+              "Usage: ctxguard audit ship <datadog|splunk|loki> <endpoint> [--token ...]",
+            );
+            process.exit(1);
+          }
+          const auditLines = fs.existsSync(engine.audit.filePath)
+            ? fs
+                .readFileSync(engine.audit.filePath, "utf-8")
+                .split(/\r?\n/)
+                .filter((l) => l.trim().length > 0)
+                .map((l) => JSON.parse(l))
+            : [];
+          const shipped = await shipAuditToSiem(
+            vendor,
+            endpoint,
+            auditLines,
+            getFlagValue(args, "--token"),
+          );
+          console.log(JSON.stringify(shipped, null, 2));
+          if (!shipped.ok) process.exit(1);
+          break;
+        }
         if (sub !== "verify") {
-          console.error("Usage: ctxguard audit verify [--json]");
+          console.error("Usage: ctxguard audit verify [--json] | ship <vendor> <endpoint>");
           process.exit(1);
         }
         const verification = engine.audit.verify();
@@ -460,10 +497,40 @@ async function main(): Promise<void> {
       }
       case "policy": {
         const sub = args[1];
+        if (sub === "optimize") {
+          const opt = optimizePolicyFromLogs(process.cwd());
+          if (args.includes("--apply")) {
+            fs.writeFileSync(path.join(process.cwd(), "ctxguard.toml"), opt.toml_snippet, "utf-8");
+          }
+          if (args.includes("--json")) {
+            console.log(JSON.stringify(opt, null, 2));
+          } else {
+            console.log(opt.toml_snippet);
+          }
+          break;
+        }
+        if (sub === "sync") {
+          const src = args[2];
+          if (!src) {
+            console.error("Usage: ctxguard policy sync <bundle-url-or-file>");
+            process.exit(1);
+          }
+          if (src.startsWith("http://") || src.startsWith("https://")) {
+            const res = await fetchAndApplyPolicyBundle(src, process.cwd());
+            console.log(JSON.stringify(res, null, 2));
+          } else {
+            const rawBundle = JSON.parse(
+              fs.readFileSync(path.resolve(process.cwd(), src), "utf-8"),
+            ) as SignedPolicyBundle;
+            const res = applySignedPolicyBundle(process.cwd(), rawBundle);
+            console.log(JSON.stringify(res, null, 2));
+          }
+          break;
+        }
         const target = args[2];
         if (sub !== "check" || !target) {
           console.error(
-            "Usage: ctxguard policy check <path-or-cmd> [--type path|command] [--json]",
+            "Usage: ctxguard policy check <path-or-cmd> [--type path|command] [--json] | optimize [--apply] | sync <url-or-file>",
           );
           process.exit(1);
         }

@@ -60,8 +60,9 @@ cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstream https://api
 # Writes .claude/settings.json hooks, .mcp.json, repo-aware SKILL.md, and ctxguard.toml
 npx @ritualdev-lab/ctxguard init --policy
 
-# Verify cryptographic HMAC-SHA256 audit chain integrity
+# Verify & ship cryptographic HMAC-SHA256 audit chain + tune policy rules
 npx @ritualdev-lab/ctxguard audit verify
+npx @ritualdev-lab/ctxguard policy optimize
 ```
 
 ### 5. Benchmark Savings, Check Health & Inspect Live Telemetry

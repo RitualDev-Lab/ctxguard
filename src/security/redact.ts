@@ -1,16 +1,18 @@
+import { scanHighEntropySecrets } from "./dlp.js";
+
 export interface RedactionReport {
   text: string;
   redactions_count: number;
   redacted_types: string[];
 }
 
-interface SecretRule {
+export interface SecretRule {
   kind: string;
   regex: RegExp;
   replacement: string;
 }
 
-const SECRET_RULES: SecretRule[] = [
+export const SECRET_RULES: SecretRule[] = [
   {
     kind: "pem_private_key",
     regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
@@ -67,6 +69,14 @@ export function redactSecrets(input: string): RedactionReport {
       total += matches.length;
       types.push(rule.kind);
       text = text.replace(rule.regex, rule.replacement);
+    }
+  }
+
+  for (const hit of scanHighEntropySecrets(text)) {
+    if (text.includes(hit.match)) {
+      total += 1;
+      if (!types.includes(hit.kind)) types.push(hit.kind);
+      text = text.split(hit.match).join(`[REDACTED:${hit.kind.toUpperCase()}]`);
     }
   }
 

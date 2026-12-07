@@ -53,6 +53,10 @@ jobs:
             assert.equal(res.output.includes("[REDACTED:AWS_ACCESS_KEY]"), true);
             const late = await engine.compactLog(raw, undefined, "ci:late", "ci", "s1", 28, true);
             assert.equal(late.applied_budget, 800);
+            const denyCmd = await engine.checkPolicyViaRust("command", "rm -rf /");
+            assert.equal(denyCmd.allowed, false);
+            const allowPath = await engine.checkPolicyViaRust("path", "src/app.ts");
+            assert.equal(allowPath.allowed, true);
             engine.close();
           '
 

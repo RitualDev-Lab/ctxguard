@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { HmacAuditLedger } from "../security/audit.js";
+import { type AuditEntry, type AuditVerifyResult, HmacAuditLedger } from "../security/audit.js";
 import { SessionCircuitBreaker } from "../security/circuit-breaker.js";
 import {
   type CtxGuardPolicy,
@@ -14,12 +14,13 @@ import {
   evaluatePathPolicy,
   loadWorkspacePolicy,
 } from "../security/policy.js";
+import { SessionSecretVault } from "../security/vault.js";
 import { SavingsMetricsStore, estimateUsdSaved } from "../telemetry/metrics.js";
 import type { CompactOptions, OptimizeResult, ReadFileOptions } from "../types.js";
 import { FallbackEngine } from "./ts-fallback.js";
 
 interface PendingCall {
-  resolve: (res: OptimizeResult) => void;
+  resolve: (res: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
@@ -126,8 +127,12 @@ class RustRpcWorker {
         clearTimeout(entry.timer);
         this.pending.delete(msg.id);
 
-        if (msg.ok && msg.result) {
-          entry.resolve({ ...msg.result, backend: "rust" });
+        if (msg.ok && msg.result !== undefined) {
+          if (typeof msg.result === "object" && msg.result !== null && "output" in msg.result) {
+            entry.resolve({ ...msg.result, backend: "rust" });
+          } else {
+            entry.resolve(msg.result);
+          }
         } else {
           entry.reject(new Error(msg.error ?? "ctxguard-core error"));
         }
@@ -149,8 +154,8 @@ class RustRpcWorker {
     return child;
   }
 
-  call(payload: Record<string, unknown>, timeoutMs = 4000): Promise<OptimizeResult> {
-    return new Promise((resolve, reject) => {
+  call<T = OptimizeResult>(payload: Record<string, unknown>, timeoutMs = 4000): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
       const child = this.ensureStarted();
       const id = this.reqId;
       this.reqId += 1;
@@ -160,7 +165,11 @@ class RustRpcWorker {
         reject(new Error("ctxguard-core RPC timeout"));
       }, timeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: resolve as (res: unknown) => void,
+        reject,
+        timer,
+      });
       child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
     });
   }
@@ -183,6 +192,7 @@ export class CtxGuardEngine {
   public readonly metrics: SavingsMetricsStore;
   public readonly audit: HmacAuditLedger;
   public readonly circuit: SessionCircuitBreaker;
+  public readonly vault: SessionSecretVault;
   public policy: CtxGuardPolicy;
 
   constructor(
@@ -194,6 +204,7 @@ export class CtxGuardEngine {
     this.metrics = new SavingsMetricsStore(workspaceDir);
     this.audit = new HmacAuditLedger(workspaceDir);
     this.circuit = new SessionCircuitBreaker(workspaceDir);
+    this.vault = new SessionSecretVault();
     this.policy = loadWorkspacePolicy(workspaceDir);
   }
 
@@ -212,6 +223,37 @@ export class CtxGuardEngine {
 
   checkCommandPolicy(command: string): PolicyDecision {
     return evaluateCommandPolicy(command, this.policy);
+  }
+
+  async checkPolicyViaRust(kind: "path" | "command", target: string): Promise<PolicyDecision> {
+    if (this.worker) {
+      try {
+        return await this.worker.call<PolicyDecision>({
+          op: "check_policy",
+          kind,
+          target,
+          workspace: this.workspaceDir,
+        });
+      } catch {
+        // Fallback to TypeScript evaluator cleanly.
+      }
+    }
+    return kind === "command" ? this.checkCommandPolicy(target) : this.checkPathPolicy(target);
+  }
+
+  async verifyAuditViaRust(entries: AuditEntry[], secret?: string): Promise<AuditVerifyResult> {
+    if (this.worker) {
+      try {
+        return await this.worker.call<AuditVerifyResult>({
+          op: "verify_audit",
+          entries,
+          secret: secret ?? null,
+        });
+      } catch {
+        // Fallback to local verifier cleanly.
+      }
+    }
+    return this.audit.verify();
   }
 
   recordAudit(input: {
