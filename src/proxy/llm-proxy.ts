@@ -9,6 +9,7 @@ import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
 import type { SavingsEvent } from "../types.js";
 import { applySlidingHistoryWindow } from "./history-window.js";
+import { resolveCacheAwareRoute } from "./router.js";
 import { type VisionGuardCounters, guardVisionContentPart } from "./vision-guard.js";
 
 export interface PrefixAlignStats {
@@ -507,6 +508,9 @@ export interface LlmProxyOptions {
   port?: number;
   host?: string;
   upstreamUrl?: string;
+  upstreamPool?: string[];
+  fastUpstreamUrl?: string;
+  fastModel?: string;
   workspaceDir?: string;
   engine?: CtxGuardEngine;
   dryRun?: boolean;
@@ -537,6 +541,17 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     process.env.CTXGUARD_UPSTREAM_URL ??
     "https://api.anthropic.com"
   ).replace(/\/+$/, "");
+  const primaryPool =
+    options.upstreamPool && options.upstreamPool.length > 0
+      ? options.upstreamPool
+      : process.env.CTXGUARD_UPSTREAM_POOL
+        ? process.env.CTXGUARD_UPSTREAM_POOL.split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [upstreamBase];
+  const fastUpstreamUrl = options.fastUpstreamUrl ?? process.env.CTXGUARD_FAST_UPSTREAM;
+  const fastModel =
+    options.fastModel ?? process.env.CTXGUARD_FAST_MODEL ?? "claude-3-5-haiku-latest";
 
   const sseSubscribers = new Set<http.ServerResponse>();
   const sessionPrefixes = new Map<string, PrefixFingerprint>();
@@ -620,6 +635,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     let outboundBody = rawBody;
     let alignStats: PrefixAlignStats | null = null;
     let prevFingerprint: PrefixFingerprint | undefined;
+    let parsedBody: Record<string, unknown> | null = null;
 
     if (req.method === "POST" && rawBody.trim().startsWith("{")) {
       try {
@@ -634,7 +650,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
           redactSecrets: engine.policy.redact_secrets,
           seenImageHashes: imgMap,
         });
-        outboundBody = JSON.stringify(aligned.body);
+        parsedBody = aligned.body;
         alignStats = aligned.stats;
         prevFingerprint = sessionPrefixes.get(sessionId);
         sessionPrefixes.set(sessionId, {
@@ -645,6 +661,18 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
       } catch {
         // Non-JSON payload passes through unchanged.
       }
+    }
+
+    const routeDecision = resolveCacheAwareRoute(sessionId, parsedBody, req.headers, {
+      primaryPool,
+      fastUpstreamUrl,
+      fastModel,
+    });
+    if (parsedBody) {
+      if (routeDecision.tier === "fast" && routeDecision.targetModel) {
+        parsedBody.model = routeDecision.targetModel;
+      }
+      outboundBody = JSON.stringify(parsedBody);
     }
 
     const finalizeTurnTelemetry = (usage: ProviderUsageMetrics): SavingsEvent | null => {
@@ -724,7 +752,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     }
 
     try {
-      const upstreamRes = await fetch(`${upstreamBase}${reqUrl}`, {
+      const upstreamRes = await fetch(`${routeDecision.upstreamUrl}${reqUrl}`, {
         method: req.method ?? "POST",
         headers: forwardHeaders,
         body: req.method === "GET" || req.method === "HEAD" ? undefined : outboundBody,
@@ -736,6 +764,9 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
           responseHeaders[key] = value;
         }
       });
+      responseHeaders["x-ctxguard-sticky-node"] = routeDecision.upstreamUrl;
+      responseHeaders["x-ctxguard-route-tier"] = routeDecision.tier;
+      responseHeaders["x-ctxguard-route-reason"] = routeDecision.reason;
       if (alignStats) {
         responseHeaders["x-ctxguard-saved-tokens"] = String(alignStats.saved_tokens);
         responseHeaders["x-ctxguard-redactions"] = String(alignStats.redactions_count);

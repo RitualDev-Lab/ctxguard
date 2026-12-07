@@ -1,0 +1,30 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/ritualdev-lab/ctxguard-sidecar
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 4871
+
+proxy:
+  upstreamUrl: "https://api.anthropic.com"
+  upstreamPool: "https://api.anthropic.com"
+  fastUpstreamUrl: ""
+  fastModel: "claude-3-5-haiku-latest"
+  prefixAlign: true
+  redactSecrets: true
+
+serviceMonitor:
+  enabled: true
+  interval: 15s
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

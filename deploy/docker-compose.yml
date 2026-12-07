@@ -1,0 +1,66 @@
+services:
+  ctxguard-proxy:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ghcr.io/ritualdev-lab/ctxguard-sidecar:latest
+    container_name: ctxguard-proxy
+    ports:
+      - "4871:4871"
+    environment:
+      CTXGUARD_UPSTREAM_URL: ${CTXGUARD_UPSTREAM_URL:-https://api.anthropic.com}
+      CTXGUARD_UPSTREAM_POOL: ${CTXGUARD_UPSTREAM_POOL:-https://api.anthropic.com}
+      CTXGUARD_FAST_UPSTREAM: ${CTXGUARD_FAST_UPSTREAM:-}
+      CTXGUARD_FAST_MODEL: ${CTXGUARD_FAST_MODEL:-claude-3-5-haiku-latest}
+      CTXGUARD_AUDIT_SECRET: ${CTXGUARD_AUDIT_SECRET:-ctxguard-team-hmac-key}
+    volumes:
+      - ../:/workspace:ro
+      - ctxguard_shared_index:/workspace/.ctxguard
+    restart: unless-stopped
+
+  ctxguard-indexer:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ghcr.io/ritualdev-lab/ctxguard-sidecar:latest
+    container_name: ctxguard-indexer
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "while true; do cd /workspace && ctxguard index || true; sleep 300; done"
+    volumes:
+      - ../:/workspace:ro
+      - ctxguard_shared_index:/workspace/.ctxguard
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: ctxguard-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - ctxguard-proxy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: ctxguard-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-ctxguard}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  ctxguard_shared_index:
+  prometheus_data:
+  grafana_data:

@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { evaluateCiGate } from "../src/action/gate.js";
 import { buildSampleSessionTurns, runReplayBenchmark } from "../src/bench/runner.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
 import { runDoctor } from "../src/doctor/checks.js";
@@ -18,6 +19,7 @@ import {
 import { PersistentSemanticIndex } from "../src/index/semantic-index.js";
 import { McpMetaRouter } from "../src/mcp/router.js";
 import { alignPromptPayload, startLlmProxy } from "../src/proxy/llm-proxy.js";
+import { pickStickyUpstream, resolveCacheAwareRoute } from "../src/proxy/router.js";
 import { HmacAuditLedger } from "../src/security/audit.js";
 import { SessionCircuitBreaker } from "../src/security/circuit-breaker.js";
 import {
@@ -885,6 +887,125 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
       pEngine.close();
     } finally {
       fs.rmSync(pDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pins sessions to warm KV nodes via sticky routing and offloads background tasks to fast tier", async () => {
+    const pool = ["https://node-a.internal", "https://node-b.internal", "https://node-c.internal"];
+    const p1 = pickStickyUpstream("coding-session-42", pool);
+    const p2 = pickStickyUpstream("coding-session-42", pool);
+    assert.equal(p1, p2);
+
+    const fastRoute = resolveCacheAwareRoute(
+      "coding-session-42",
+      { messages: [{ role: "user", content: "Summarize these lint errors quickly" }] },
+      {},
+      {
+        primaryPool: pool,
+        fastUpstreamUrl: "http://127.0.0.1:11434",
+        fastModel: "claude-3-5-haiku-latest",
+      },
+    );
+    assert.equal(fastRoute.tier, "fast");
+    assert.equal(fastRoute.targetModel, "claude-3-5-haiku-latest");
+
+    // Verify end-to-end proxy forwards headers cleanly across primary & fast upstreams
+    let primaryHits = 0;
+    let fastModelSeen = "";
+    const primarySrv = http.createServer((_req, res) => {
+      primaryHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const fastSrv = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const c of req) body += c.toString();
+      fastModelSeen = String((JSON.parse(body) as { model?: string }).model ?? "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((r) => primarySrv.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => fastSrv.listen(0, "127.0.0.1", r));
+    const pUrl = `http://127.0.0.1:${(primarySrv.address() as AddressInfo).port}`;
+    const fUrl = `http://127.0.0.1:${(fastSrv.address() as AddressInfo).port}`;
+
+    const rDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-route-"));
+    const proxy = await startLlmProxy({
+      port: 0,
+      workspaceDir: rDir,
+      upstreamPool: [pUrl],
+      fastUpstreamUrl: fUrl,
+      fastModel: "haiku-fast",
+    });
+    try {
+      const codingRes = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ctxguard-session": "s-code" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-5",
+          tools: [{ name: "edit_file", input_schema: {} }],
+          messages: [{ role: "user", content: "Refactor auth module" }],
+        }),
+      });
+      assert.equal(codingRes.headers.get("x-ctxguard-route-tier"), "primary");
+      assert.equal(primaryHits, 1);
+
+      const bgRes = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-ctxguard-session": "s-code" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-5",
+          messages: [{ role: "user", content: "Summarize build output" }],
+        }),
+      });
+      assert.equal(bgRes.headers.get("x-ctxguard-route-tier"), "fast");
+      assert.equal(fastModelSeen, "haiku-fast");
+    } finally {
+      await proxy.close();
+      await new Promise<void>((r) => primarySrv.close(() => r()));
+      await new Promise<void>((r) => fastSrv.close(() => r()));
+      fs.rmSync(rDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates sidecar Grafana/Helm/Docker assets and enforces GitHub ctxguard-action CI gate", async () => {
+    const grafanaJson = JSON.parse(
+      fs.readFileSync(path.resolve("deploy/grafana/dashboards/ctxguard-roi.json"), "utf-8"),
+    ) as { panels: unknown[] };
+    assert.equal(Array.isArray(grafanaJson.panels) && grafanaJson.panels.length >= 6, true);
+    assert.equal(fs.existsSync("deploy/Dockerfile"), true);
+    assert.equal(fs.existsSync("deploy/docker-compose.yml"), true);
+    assert.equal(fs.existsSync("deploy/helm/ctxguard/Chart.yaml"), true);
+    assert.equal(fs.existsSync("action.yml"), true);
+
+    const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-gate-"));
+    try {
+      const logLines = [
+        ...Array.from({ length: 60 }, (_, i) => `✔ pass ${i}`),
+        "ERROR: NullPointerException in AuthService",
+      ].join("\n");
+      fs.writeFileSync(path.join(gateDir, "ci.log"), logLines, "utf-8");
+      fs.writeFileSync(path.join(gateDir, ".env"), "API_KEY=secret\n", "utf-8");
+      fs.writeFileSync(path.join(gateDir, "huge.bin"), Buffer.alloc(600 * 1024, 65));
+
+      const res = await evaluateCiGate({
+        workspaceDir: gateDir,
+        logPath: "ci.log",
+        maxBlobKb: 512,
+        failOnViolation: true,
+      });
+      assert.equal(res.passed, false);
+      assert.equal(res.log_reduction_pct >= 50, true);
+      assert.equal(
+        res.violations.some((v) => v.kind === "oversized_blob" && v.target === "huge.bin"),
+        true,
+      );
+      assert.equal(
+        res.violations.some((v) => v.kind === "policy_denied" && v.target === ".env"),
+        true,
+      );
+    } finally {
+      fs.rmSync(gateDir, { recursive: true, force: true });
     }
   });
 });

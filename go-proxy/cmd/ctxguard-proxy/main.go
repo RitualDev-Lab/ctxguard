@@ -56,9 +56,22 @@ func (b *sseBroker) publish(payload []byte) {
 func main() {
 	listenAddr := flag.String("listen", ":4871", "HTTP listen address")
 	upstreamRaw := flag.String("upstream", envOr("CTXGUARD_UPSTREAM_URL", "https://api.anthropic.com"), "Upstream LLM API base URL")
+	upstreamsRaw := flag.String("upstreams", envOr("CTXGUARD_UPSTREAM_POOL", ""), "Comma-separated primary KV-cache node URLs for sticky routing")
+	fastUpstream := flag.String("fast-upstream", envOr("CTXGUARD_FAST_UPSTREAM", ""), "Optional fast/cheap upstream URL for summarization/indexing")
+	fastModel := flag.String("fast-model", envOr("CTXGUARD_FAST_MODEL", "claude-3-5-haiku-latest"), "Model override for background fast tier")
 	prefixAlign := flag.Bool("prefix-align", true, "Deterministically sort tools and inject cache_control breakpoints")
 	redactSecrets := flag.Bool("redact", true, "Redact credentials and tokens before forwarding")
 	flag.Parse()
+
+	pool := []string{strings.TrimRight(*upstreamRaw, "/")}
+	if strings.TrimSpace(*upstreamsRaw) != "" {
+		pool = strings.Split(*upstreamsRaw, ",")
+	}
+	routerCfg := align.StickyRouterConfig{
+		PrimaryPool:     pool,
+		FastUpstreamURL: *fastUpstream,
+		FastModel:       *fastModel,
+	}
 
 	upstreamURL, err := url.Parse(strings.TrimRight(*upstreamRaw, "/"))
 	if err != nil {
@@ -139,16 +152,30 @@ func main() {
 		outbound := bodyBytes
 		var stats align.PayloadStats
 		hasStats := false
+		var parsedDoc map[string]any
 		if r.Method == http.MethodPost && strings.HasPrefix(strings.TrimSpace(string(bodyBytes)), "{") {
 			if aligned, st, aErr := align.AlignAndRedactPayload(bodyBytes, *prefixAlign, *redactSecrets); aErr == nil {
 				outbound = aligned
 				stats = st
 				hasStats = true
+				_ = json.Unmarshal(aligned, &parsedDoc)
 			}
 		}
 
-		target := *upstreamURL
-		target.Path = strings.TrimRight(upstreamURL.Path, "/") + r.URL.Path
+		decision := align.ResolveCacheAwareRoute(sessionID, parsedDoc, r.Header, routerCfg)
+		if decision.Tier == "fast" && decision.TargetModel != "" && parsedDoc != nil {
+			parsedDoc["model"] = decision.TargetModel
+			if reEncoded, mErr := json.Marshal(parsedDoc); mErr == nil {
+				outbound = reEncoded
+			}
+		}
+
+		chosenURL, pErr := url.Parse(decision.UpstreamURL)
+		if pErr != nil {
+			chosenURL = upstreamURL
+		}
+		target := *chosenURL
+		target.Path = strings.TrimRight(chosenURL.Path, "/") + r.URL.Path
 		target.RawQuery = r.URL.RawQuery
 
 		upReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), bytes.NewReader(outbound))
@@ -177,6 +204,8 @@ func main() {
 				w.Header().Add(k, v)
 			}
 		}
+		w.Header().Set("X-CtxGuard-Sticky-Node", decision.UpstreamURL)
+		w.Header().Set("X-CtxGuard-Route-Tier", decision.Tier)
 		if hasStats {
 			w.Header().Set("X-CtxGuard-Saved-Tokens", strconv.Itoa(stats.SavedTokens))
 			w.Header().Set("X-CtxGuard-Redactions", strconv.Itoa(stats.RedactionsCount))

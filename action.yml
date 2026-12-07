@@ -1,0 +1,73 @@
+name: "CtxGuard CI Log Compactor & Context Gate"
+description: "Compacts noisy failing CI logs into high-signal PR comments and gates PRs introducing oversized unindexed blobs or ctxguard.toml policy violations."
+author: "RitualDev Lab"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  log-path:
+    description: "Optional path to raw build/test log file to compact and summarize"
+    required: false
+    default: ""
+  max-blob-kb:
+    description: "Maximum allowed unindexed file size in KB before flagging"
+    required: false
+    default: "512"
+  max-log-tokens:
+    description: "Maximum token budget for compacted CI failure summaries"
+    required: false
+    default: "1500"
+  fail-on-violation:
+    description: "Fail the workflow step when oversized blobs or policy violations are detected"
+    required: false
+    default: "true"
+  comment-pr:
+    description: "Post compacted CI report as a PR comment when running on pull_request"
+    required: false
+    default: "false"
+  pr-number:
+    description: "Optional explicit PR number override"
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token used to post PR comments"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  reduction-pct:
+    description: "Token reduction percentage achieved on compacted CI logs"
+    value: ${{ steps.gate.outputs.reduction-pct }}
+  violations-count:
+    description: "Number of oversized blob, policy, or audit violations detected"
+    value: ${{ steps.gate.outputs.violations-count }}
+  usd-saved:
+    description: "Estimated USD saved from log compaction"
+    value: ${{ steps.gate.outputs.usd-saved }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure ctxguard Gate Runtime
+      shell: bash
+      run: |
+        if [ ! -f "${{ github.action_path }}/dist/action/gate.js" ]; then
+          cd "${{ github.action_path }}"
+          npm ci --no-audit --no-fund
+          npm run build
+        fi
+
+    - name: Run CtxGuard CI Gate
+      id: gate
+      shell: bash
+      env:
+        INPUT_LOG_PATH: ${{ inputs.log-path }}
+        INPUT_MAX-BLOB-KB: ${{ inputs.max-blob-kb }}
+        INPUT_MAX-LOG-TOKENS: ${{ inputs.max-log-tokens }}
+        INPUT_FAIL-ON-VIOLATION: ${{ inputs.fail-on-violation }}
+        INPUT_COMMENT-PR: ${{ inputs.comment-pr }}
+        INPUT_PR-NUMBER: ${{ inputs.pr-number }}
+        INPUT_GITHUB-TOKEN: ${{ inputs.github-token }}
+      run: node "${{ github.action_path }}/dist/action/gate.js"

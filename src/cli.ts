@@ -2,6 +2,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { evaluateCiGate } from "./action/gate.js";
 import {
   buildSampleSessionTurns,
   formatBenchmarkReport,
@@ -47,6 +48,7 @@ COMMANDS:
   dashboard [opts]          Start standalone live web telemetry dashboard (/dashboard)
   bench [file.jsonl]        Replay session logs with vs. without ctxguard and prove USD/cache savings
   doctor [opts]             Diagnose Rust/Go native binaries, hooks, policy, audit & proxy health
+  gate [opts]               Run CI log compactor + blob & ctxguard.toml policy gate
   index [opts]              Build/refresh commit-keyed Semantic Repo Index (or --export/--import bundle)
   symbol <name> [opts]      Query symbol definitions, callers (--callers), or impact (--impact)
   handoff [opts]            Emit or --verify HMAC-signed Sub-Agent Context Handoff Capsule
@@ -327,10 +329,19 @@ async function main(): Promise<void> {
       }
       case "proxy":
       case "dashboard": {
+        const upstreamsRaw = getFlagValue(args, "--upstreams");
         const running = await startLlmProxy({
           port: getNumFlag(args, "--port") ?? 4870,
           host: getFlagValue(args, "--host") ?? "127.0.0.1",
           upstreamUrl: getFlagValue(args, "--upstream"),
+          upstreamPool: upstreamsRaw
+            ? upstreamsRaw
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : undefined,
+          fastUpstreamUrl: getFlagValue(args, "--fast-upstream"),
+          fastModel: getFlagValue(args, "--fast-model"),
           workspaceDir: process.cwd(),
           engine,
         });
@@ -367,6 +378,22 @@ async function main(): Promise<void> {
           console.log(formatDoctorReport(report));
         }
         if (!report.healthy) process.exit(1);
+        break;
+      }
+      case "gate": {
+        const res = await evaluateCiGate({
+          workspaceDir: process.cwd(),
+          logPath: getFlagValue(args, "--log"),
+          maxBlobKb: getNumFlag(args, "--max-blob-kb"),
+          maxLogTokens: getNumFlag(args, "--max-tokens"),
+          failOnViolation: !args.includes("--no-fail"),
+        });
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.log(res.summary_markdown);
+        }
+        if (!res.passed) process.exit(1);
         break;
       }
       case "index": {

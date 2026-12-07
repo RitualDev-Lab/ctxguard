@@ -51,9 +51,19 @@ npx @ritualdev-lab/ctxguard read src/server.ts --start 42 --end 95
 # TypeScript proxy + live web UI at http://127.0.0.1:4870/dashboard
 npx @ritualdev-lab/ctxguard proxy --port 4870 --upstream https://api.anthropic.com
 
-# High-throughput Go proxy
-cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstream https://api.anthropic.com
+# High-throughput Go proxy with sticky session affinity + background fast tiering
+cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstreams https://api.anthropic.com --fast-upstream http://127.0.0.1:11434
 ```
+
+### 3b. Production Team Sidecar & GitHub Marketplace Action
+```bash
+# Team Go proxy + shared Semantic Index + Prometheus + pre-configured Grafana ROI dashboards
+cd deploy && docker compose up -d
+
+# Or deploy to Kubernetes via Helm chart:
+helm install ctxguard ./deploy/helm/ctxguard
+```
+Use **`RitualDev-Lab/ctxguard@v0.1.0`** ([action.yml](action.yml)) in GitHub Actions workflows to compact noisy CI logs and gate PRs introducing oversized blobs or `ctxguard.toml` policy violations.
 
 ### 4. Generate Hooks, Sandbox Policy (`ctxguard.toml`) & `SKILL.md`
 ```bash

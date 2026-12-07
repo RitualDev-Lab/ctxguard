@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ctxguard
+description: Enterprise Context Optimization, Sticky Prompt-Cache Proxy & Semantic Control Plane
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
