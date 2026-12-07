@@ -5,6 +5,9 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { CtxGuardEngine } from "../core/engine.js";
+import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
+import { PersistentSemanticIndex } from "../index/semantic-index.js";
+import { McpMetaRouter } from "./router.js";
 
 function resolveSafePath(workspaceDir: string, targetPath: string): string {
   const root = path.resolve(workspaceDir);
@@ -16,13 +19,23 @@ function resolveSafePath(workspaceDir: string, targetPath: string): string {
   return resolved;
 }
 
-export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
+export function createCtxGuardMcpServer(
+  workspaceDir = process.cwd(),
+  customRouter?: McpMetaRouter,
+): {
   server: McpServer;
   engine: CtxGuardEngine;
+  semanticIndex: PersistentSemanticIndex;
+  router: McpMetaRouter;
   start: () => Promise<void>;
   stop: () => Promise<void>;
 } {
   const engine = new CtxGuardEngine(workspaceDir);
+  const semanticIndex = new PersistentSemanticIndex(workspaceDir);
+  const router = customRouter ?? new McpMetaRouter(engine);
+  if (!customRouter) {
+    router.loadFromMcpJson(workspaceDir);
+  }
   const server = new McpServer({
     name: "ctxguard-mcp",
     version: "0.1.0",
@@ -319,9 +332,127 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
     },
   );
 
+  server.tool(
+    "ctx_symbol",
+    "Look up symbol definitions, signatures, and line ranges from the persistent commit-keyed Semantic Repo Index.",
+    {
+      query: z.string().describe("Symbol name or substring to find"),
+    },
+    async ({ query }) => {
+      const matches = await semanticIndex.findSymbol(query);
+      return {
+        content: [{ type: "text", text: JSON.stringify(matches.slice(0, 20), null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_callers",
+    "Find cross-file callers of a symbol using the Tree-sitter call-graph index without running multi-file grep.",
+    {
+      symbol: z.string().describe("Exact symbol/function name"),
+    },
+    async ({ symbol }) => {
+      const callers = await semanticIndex.findCallers(symbol);
+      return {
+        content: [{ type: "text", text: JSON.stringify(callers.slice(0, 30), null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_impact",
+    "Compute 2-hop transitive caller impact graph and affected files for a symbol.",
+    {
+      symbol: z.string().describe("Target symbol to analyze"),
+      hops: z
+        .number()
+        .int()
+        .positive()
+        .max(4)
+        .optional()
+        .describe("Transitive hop depth (default 2)"),
+    },
+    async ({ symbol, hops }) => {
+      const report = await semanticIndex.analyzeImpact(symbol, hops ?? 2);
+      return {
+        content: [{ type: "text", text: JSON.stringify(report, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_create_handoff",
+    "Generate a compact HMAC-signed Sub-Agent Context Handoff Capsule (modified AST diffs, touched symbols & redacted failures).",
+    {
+      goal: z.string().optional().describe("Sub-agent goal description"),
+      session_id: z.string().optional().describe("Session identifier"),
+      max_tokens: z
+        .number()
+        .int()
+        .positive()
+        .optional()
+        .describe("Max capsule token budget (default 1200)"),
+    },
+    async ({ goal, session_id, max_tokens }) => {
+      const capsule = await createHandoffCapsule(workspaceDir, engine, {
+        goal,
+        sessionId: session_id ?? "mcp",
+        maxTokens: max_tokens,
+      });
+      return {
+        content: [
+          { type: "text", text: `${formatHandoffMarkdown(capsule)}\n\n${JSON.stringify(capsule)}` },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_find_tool",
+    "Meta-Tool Lazy Schema Router: discover downstream MCP tools by intent without loading bloated JSON schemas.",
+    {
+      intent: z.string().describe("Natural-language intent or keyword"),
+      limit: z.number().int().positive().max(20).optional().describe("Max matching tools"),
+    },
+    async ({ intent, limit }) => {
+      const matches = router.findTools(intent, limit ?? 5);
+      return {
+        content: [{ type: "text", text: JSON.stringify(matches, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_invoke_tool",
+    "Meta-Tool Lazy Schema Router: invoke a downstream MCP tool through policy, secret redaction & output compaction.",
+    {
+      server: z.string().describe("Target downstream MCP server name"),
+      tool: z.string().describe("Tool name on downstream server"),
+      args: z.record(z.string(), z.unknown()).optional().describe("Tool arguments object"),
+      session_id: z.string().optional().describe("Session ID"),
+      max_tokens: z.number().int().positive().optional().describe("Max compacted output tokens"),
+    },
+    async ({ server: srvName, tool, args, session_id, max_tokens }) => {
+      const res = await router.invokeTool({
+        server: srvName,
+        tool,
+        args,
+        sessionId: session_id ?? "mcp",
+        maxTokens: max_tokens,
+      });
+      return {
+        content: [{ type: "text", text: res.output }],
+        isError: !res.ok,
+      };
+    },
+  );
+
   return {
     server,
     engine,
+    semanticIndex,
+    router,
     start: async () => {
       const transport = new StdioServerTransport();
       await server.connect(transport);

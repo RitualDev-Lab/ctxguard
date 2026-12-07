@@ -165,3 +165,78 @@ func GuardImagePart(part map[string]any, msgIdx int, seen map[string]int, stats 
 	seen[hashHex] = msgIdx
 	return part
 }
+
+// ApplySlidingHistoryWindow tombstones stale tool outputs strictly older than the active tail
+// and injects Breakpoint 2 (`cache_control: {"type":"ephemeral"}`) at the boundary message.
+func ApplySlidingHistoryWindow(messages []any, keepRecent int, minChars int, injectBreakpoint bool, stats *PayloadStats) {
+	if keepRecent <= 0 {
+		keepRecent = 6
+	}
+	if minChars <= 0 {
+		minChars = 360
+	}
+	if len(messages) < keepRecent+2 {
+		return
+	}
+	boundaryIdx := len(messages) - keepRecent - 1
+	for i := 0; i <= boundaryIdx; i++ {
+		msg, ok := messages[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		if msg["role"] == "tool" {
+			if rawTxt, ok := msg["content"].(string); ok && len(rawTxt) > minChars && !strings.HasPrefix(rawTxt, "[ctxguard history-window:") {
+				beforeTok := EstimateTokens(rawTxt)
+				sum := sha256.Sum256([]byte(rawTxt))
+				stub := fmt.Sprintf("[ctxguard history-window: tombstoned stale tool output from msg #%d (%d tokens reclaimed, sha256:%s)]", i+1, beforeTok, hex.EncodeToString(sum[:6]))
+				afterTok := EstimateTokens(stub)
+				msg["content"] = stub
+				stats.TombstonedBlocks++
+				if beforeTok > afterTok {
+					stats.HistoryTokensReclaimed += beforeTok - afterTok
+				}
+				continue
+			}
+		}
+
+		if parts, ok := msg["content"].([]any); ok {
+			for pIdx, rawPart := range parts {
+				part, ok := rawPart.(map[string]any)
+				if !ok {
+					continue
+				}
+				if part["type"] == "tool_result" {
+					rawTxt := ""
+					useContentField := true
+					if s, ok := part["content"].(string); ok {
+						rawTxt = s
+					} else if s, ok := part["text"].(string); ok {
+						rawTxt = s
+						useContentField = false
+					}
+					if len(rawTxt) > minChars && !strings.HasPrefix(rawTxt, "[ctxguard history-window:") {
+						beforeTok := EstimateTokens(rawTxt)
+						sum := sha256.Sum256([]byte(rawTxt))
+						stub := fmt.Sprintf("[ctxguard history-window: tombstoned stale tool_result from msg #%d (%d tokens reclaimed, sha256:%s)]", i+1, beforeTok, hex.EncodeToString(sum[:6]))
+						afterTok := EstimateTokens(stub)
+						if useContentField {
+							part["content"] = stub
+						} else {
+							part["text"] = stub
+						}
+						stats.TombstonedBlocks++
+						if beforeTok > afterTok {
+							stats.HistoryTokensReclaimed += beforeTok - afterTok
+						}
+					}
+				}
+				if injectBreakpoint && i == boundaryIdx && pIdx == len(parts)-1 {
+					if _, exists := part["cache_control"]; !exists {
+						part["cache_control"] = map[string]any{"type": "ephemeral"}
+						stats.BreakpointsInjected++
+					}
+				}
+			}
+		}
+	}
+}

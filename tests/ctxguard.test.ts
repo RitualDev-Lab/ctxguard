@@ -9,11 +9,14 @@ import { after, before, describe, it } from "node:test";
 import { buildSampleSessionTurns, runReplayBenchmark } from "../src/bench/runner.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
 import { runDoctor } from "../src/doctor/checks.js";
+import { createHandoffCapsule, verifyHandoffCapsule } from "../src/handoff/capsule.js";
 import {
   installIntegrations,
   processClaudeHook,
   shouldWrapBashCommand,
 } from "../src/hooks/claude.js";
+import { PersistentSemanticIndex } from "../src/index/semantic-index.js";
+import { McpMetaRouter } from "../src/mcp/router.js";
 import { alignPromptPayload, startLlmProxy } from "../src/proxy/llm-proxy.js";
 import { HmacAuditLedger } from "../src/security/audit.js";
 import { SessionCircuitBreaker } from "../src/security/circuit-breaker.js";
@@ -639,5 +642,146 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.equal(aligned.stats.exif_bytes_stripped, 10);
     assert.equal(aligned.stats.images_deduped, 1);
     assert.equal(JSON.stringify(aligned.body).includes("duplicate screenshot sha256:"), true);
+  });
+
+  it("builds persistent repo semantic index with cross-file callers and team bundle sync", async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-semidx-"));
+    try {
+      fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, "src", "auth.ts"),
+        "export function verifyJwt(tok: string): boolean {\n  return tok.length > 0;\n}\n",
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(repoDir, "src", "api.ts"),
+        "import { verifyJwt } from './auth.js';\nexport function handleLogin(t: string) {\n  return verifyJwt(t);\n}\n",
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(repoDir, "src", "routes.ts"),
+        "import { handleLogin } from './api.js';\nexport function dispatch() {\n  return handleLogin('x');\n}\n",
+        "utf-8",
+      );
+
+      const idx = new PersistentSemanticIndex(repoDir);
+      const snap = await idx.refresh();
+      assert.equal(snap.file_count, 3);
+      assert.equal(snap.symbol_count >= 3, true);
+
+      const defs = await idx.findSymbol("verifyJwt");
+      assert.equal(defs.length, 1);
+      assert.equal(defs[0].file, "src/auth.ts");
+
+      const impact = await idx.analyzeImpact("verifyJwt", 2);
+      assert.equal(
+        impact.direct_callers.some((c) => c.caller_symbol === "handleLogin"),
+        true,
+      );
+      assert.equal(impact.transitive_symbols.includes("dispatch"), true);
+      assert.equal(impact.affected_files.includes("src/routes.ts"), true);
+
+      const { bundlePath } = await idx.exportBundle();
+      const imported = idx.importBundle(bundlePath);
+      assert.equal(imported.index_key, snap.index_key);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("creates HMAC-verified sub-agent handoff capsules and injects them on Task PreToolUse", async () => {
+    const handoffEngine = new CtxGuardEngine(tmpDir, true);
+    const capsule = await createHandoffCapsule(tmpDir, handoffEngine, {
+      goal: `Rotate API key AKIA${"IOSFODNN7EXAMPLE"}`,
+      sessionId: "orch-1",
+    });
+    assert.equal(capsule.goal.includes("IOSFODNN7EXAMPLE"), false);
+    assert.equal(capsule.redactions_count >= 1, true);
+    assert.equal(verifyHandoffCapsule(capsule).valid, true);
+
+    const tampered = { ...capsule, goal: "Tampered goal" };
+    assert.equal(verifyHandoffCapsule(tampered).valid, false);
+
+    const taskHook = await processClaudeHook(
+      {
+        hook_event_name: "PreToolUse",
+        session_id: "orch-1",
+        tool_name: "Task",
+        tool_input: { description: "Fix auth validation" },
+      },
+      handoffEngine,
+    );
+    assert.equal(
+      taskHook.hookSpecificOutput?.additionalContext?.includes("[ctxguard Handoff Capsule"),
+      true,
+    );
+    handoffEngine.close();
+  });
+
+  it("routes downstream MCP tools lazily behind ctx_find_tool + ctx_invoke_tool saving >75% schema tokens", async () => {
+    const router = new McpMetaRouter(engine);
+    for (let i = 0; i < 20; i += 1) {
+      router.registerTool({
+        server: i % 2 === 0 ? "postgres-mcp" : "github-mcp",
+        name: i === 0 ? "run_sql_query" : `tool_action_${i}`,
+        description:
+          i === 0
+            ? "Execute read-only SQL database queries against PostgreSQL analytics tables."
+            : `Auxiliary enterprise operation number ${i} with extended parameter documentation.`,
+        inputSchema: {
+          type: "object",
+          required: ["query"],
+          properties: {
+            query: { type: "string", description: "SQL statement or query filter expression" },
+            limit: { type: "number", description: "Maximum number of rows to return" },
+            offset: { type: "number", description: "Pagination row offset" },
+          },
+        },
+        handler: async (args) => ({ rows: [{ id: 1, q: args.query }] }),
+      });
+    }
+
+    const savings = router.measureSchemaSavings();
+    assert.equal(savings.reduction_pct >= 75, true);
+
+    const matches = router.findTools("postgresql sql query");
+    assert.equal(matches[0].tool, "run_sql_query");
+
+    const invoked = await router.invokeTool({
+      server: "postgres-mcp",
+      tool: "run_sql_query",
+      args: { query: "SELECT 1" },
+    });
+    assert.equal(invoked.ok, true);
+    assert.equal(invoked.output.includes("SELECT 1"), true);
+  });
+
+  it("tombstones stale tool_result history and injects sliding Breakpoint 2 cache_control", () => {
+    const stalePayload = Array.from({ length: 24 }, (_, i) => `row ${i}: verbose log payload`).join(
+      "\n",
+    );
+    const messages = Array.from({ length: 10 }, (_, idx) => ({
+      role: "user",
+      content:
+        idx === 1
+          ? [{ type: "tool_result", content: stalePayload }]
+          : [{ type: "text", text: `turn ${idx} compact message` }],
+    }));
+
+    const aligned = alignPromptPayload({
+      system: "Enterprise coding prompt prefix. ".repeat(14),
+      tools: [{ name: "a_tool", input_schema: {} }],
+      messages,
+    });
+
+    assert.equal(aligned.stats.tombstoned_blocks, 1);
+    assert.equal(aligned.stats.history_tokens_reclaimed > 50, true);
+    assert.equal(
+      JSON.stringify(aligned.body.messages).includes("ctxguard history-window: tombstoned"),
+      true,
+    );
+    // Boundary message (index 10 - 6 - 1 = 3) carries Breakpoint 2 cache_control
+    const outMsgs = aligned.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    assert.ok(outMsgs[3].content[0].cache_control);
   });
 });
