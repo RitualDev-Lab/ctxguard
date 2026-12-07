@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./action/gate.js";
 export * from "./bench/runner.js";
 export * from "./core/engine.js";
 export * from "./core/ts-fallback.js";
@@ -13,6 +14,7 @@ export * from "./payload/git-diff.js";
 export * from "./payload/schema-fold.js";
 export * from "./proxy/history-window.js";
 export * from "./proxy/llm-proxy.js";
+export * from "./proxy/router.js";
 export * from "./proxy/vision-guard.js";
 export * from "./security/audit.js";
 export * from "./security/circuit-breaker.js";

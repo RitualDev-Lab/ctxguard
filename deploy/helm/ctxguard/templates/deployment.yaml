@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-ctxguard
+  labels:
+    app: ctxguard
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: ctxguard
+  template:
+    metadata:
+      labels:
+        app: ctxguard
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.service.port }}"
+        prometheus.io/path: "/metrics"
+    spec:
+      containers:
+        - name: ctxguard-proxy
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "--listen"
+            - ":{{ .Values.service.port }}"
+          env:
+            - name: CTXGUARD_UPSTREAM_URL
+              value: "{{ .Values.proxy.upstreamUrl }}"
+            - name: CTXGUARD_UPSTREAM_POOL
+              value: "{{ .Values.proxy.upstreamPool }}"
+            - name: CTXGUARD_FAST_UPSTREAM
+              value: "{{ .Values.proxy.fastUpstreamUrl }}"
+            - name: CTXGUARD_FAST_MODEL
+              value: "{{ .Values.proxy.fastModel }}"
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

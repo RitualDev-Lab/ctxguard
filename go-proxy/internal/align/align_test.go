@@ -3,6 +3,7 @@ package align
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 )
@@ -172,5 +173,27 @@ func TestSlidingHistoryWindowTombstonesStaleToolResults(t *testing.T) {
 	}
 	if !strings.Contains(string(outBytes), "ctxguard history-window: tombstoned stale tool_result") {
 		t.Fatalf("missing tombstone in output")
+	}
+}
+
+func TestStickyRoutingAndBackgroundFastTiering(t *testing.T) {
+	cfg := StickyRouterConfig{
+		PrimaryPool:     []string{"https://node-a.internal", "https://node-b.internal", "https://node-c.internal"},
+		FastUpstreamURL: "http://127.0.0.1:11434",
+		FastModel:       "claude-3-5-haiku-latest",
+	}
+
+	d1 := ResolveCacheAwareRoute("session-xyz", map[string]any{"tools": []any{map[string]any{"name": "read"}}}, http.Header{}, cfg)
+	d2 := ResolveCacheAwareRoute("session-xyz", map[string]any{"tools": []any{map[string]any{"name": "read"}}}, http.Header{}, cfg)
+	if d1.Tier != "primary" || d1.UpstreamURL != d2.UpstreamURL {
+		t.Fatalf("expected deterministic sticky primary affinity, got %+v vs %+v", d1, d2)
+	}
+
+	fastDoc := map[string]any{
+		"messages": []any{map[string]any{"role": "user", "content": "Summarize these lint errors quickly"}},
+	}
+	df := ResolveCacheAwareRoute("session-xyz", fastDoc, http.Header{}, cfg)
+	if df.Tier != "fast" || df.UpstreamURL != "http://127.0.0.1:11434" || df.TargetModel != "claude-3-5-haiku-latest" {
+		t.Fatalf("expected background fast tier offload, got %+v", df)
 	}
 }
