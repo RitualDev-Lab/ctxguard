@@ -23,6 +23,12 @@ export function formatPrometheusMetrics(summary: StatsSummary): string {
     "# HELP ctxguard_cache_hits_total Total SHA-256 session diff cache hits",
     "# TYPE ctxguard_cache_hits_total counter",
     `ctxguard_cache_hits_total ${summary.cache_hits}`,
+    "# HELP ctxguard_provider_cache_read_tokens_total Upstream billed prompt cache_read tokens",
+    "# TYPE ctxguard_provider_cache_read_tokens_total counter",
+    `ctxguard_provider_cache_read_tokens_total ${summary.provider_cache_read_tokens}`,
+    "# HELP ctxguard_provider_cache_creation_tokens_total Upstream prompt cache_creation tokens",
+    "# TYPE ctxguard_provider_cache_creation_tokens_total counter",
+    `ctxguard_provider_cache_creation_tokens_total ${summary.provider_cache_creation_tokens}`,
     "# HELP ctxguard_user_saved_tokens_total Saved tokens partitioned by user_id",
     "# TYPE ctxguard_user_saved_tokens_total counter",
   ];

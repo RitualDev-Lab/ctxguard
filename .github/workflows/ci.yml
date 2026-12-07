@@ -51,6 +51,8 @@ jobs:
             assert.equal(res.backend, "rust");
             assert.equal(res.output.includes("[x2 repeated]"), true);
             assert.equal(res.output.includes("[REDACTED:AWS_ACCESS_KEY]"), true);
+            const late = await engine.compactLog(raw, undefined, "ci:late", "ci", "s1", 28, true);
+            assert.equal(late.applied_budget, 800);
             engine.close();
           '
 

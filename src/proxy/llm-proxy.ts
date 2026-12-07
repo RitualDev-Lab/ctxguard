@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { CtxGuardEngine } from "../core/engine.js";
@@ -5,6 +6,7 @@ import { compactLogText, estimateTokens, foldJsonText } from "../core/ts-fallbac
 import { redactSecrets } from "../security/redact.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
+import type { SavingsEvent } from "../types.js";
 
 export interface PrefixAlignStats {
   raw_tokens: number;
@@ -15,11 +17,20 @@ export interface PrefixAlignStats {
   breakpoints_injected: number;
   tools_sorted: number;
   folded_blocks: number;
+  system_hash: string;
+  tools_hash: string;
 }
 
 export interface AlignedPayloadResult {
   body: Record<string, unknown>;
   stats: PrefixAlignStats;
+}
+
+export interface ProviderUsageMetrics {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_input_tokens: number;
+  cache_creation_input_tokens: number;
 }
 
 const FOLD_THRESHOLD_CHARS = 4500;
@@ -48,6 +59,14 @@ function getToolSortKey(tool: unknown): string {
   return JSON.stringify(rec);
 }
 
+function sha256Short(val: unknown): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify(val ?? ""))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 function processTextWithSecurity(
   text: string,
   enableRedact: boolean,
@@ -69,10 +88,39 @@ function processTextWithSecurity(
 }
 
 /**
- * Deterministically aligns LLM request payloads for maximum KV prompt-cache hit rates:
- * 1. Sorts tool definitions deterministically by name so dynamic ordering never busts KV caches.
- * 2. Injects `cache_control: { type: "ephemeral" }` breakpoints on static system & tool prefixes.
- * 3. Redacts secrets before ingestion and folds oversized tool_result blocks.
+ * Extracts Anthropic or OpenAI usage counters from a parsed JSON chunk or non-streaming body.
+ */
+export function extractUsageFromPayload(
+  obj: Record<string, unknown>,
+  acc: ProviderUsageMetrics,
+): void {
+  const topUsage = obj.usage as Record<string, unknown> | undefined;
+  const msgObj = obj.message as Record<string, unknown> | undefined;
+  const msgUsage = msgObj?.usage as Record<string, unknown> | undefined;
+
+  for (const u of [msgUsage, topUsage]) {
+    if (!u || typeof u !== "object") continue;
+    if (typeof u.input_tokens === "number") acc.input_tokens = u.input_tokens;
+    if (typeof u.output_tokens === "number") acc.output_tokens = u.output_tokens;
+    if (typeof u.cache_read_input_tokens === "number") {
+      acc.cache_read_input_tokens = u.cache_read_input_tokens;
+    }
+    if (typeof u.cache_creation_input_tokens === "number") {
+      acc.cache_creation_input_tokens = u.cache_creation_input_tokens;
+    }
+
+    // OpenAI streaming/response format
+    if (typeof u.prompt_tokens === "number") acc.input_tokens = u.prompt_tokens;
+    if (typeof u.completion_tokens === "number") acc.output_tokens = u.completion_tokens;
+    const details = u.prompt_tokens_details as Record<string, unknown> | undefined;
+    if (details && typeof details.cached_tokens === "number") {
+      acc.cache_read_input_tokens = details.cached_tokens;
+    }
+  }
+}
+
+/**
+ * Deterministically aligns LLM request payloads for maximum KV prompt-cache hit rates.
  */
 export function alignPromptPayload(
   inputBody: Record<string, unknown>,
@@ -88,7 +136,6 @@ export function alignPromptPayload(
   let breakpointsInjected = 0;
   let toolsSorted = 0;
 
-  // 1. Align `tools` deterministically and add cache breakpoint on the final tool schema.
   if (Array.isArray(cloned.tools) && cloned.tools.length > 0) {
     toolsSorted = cloned.tools.length;
     if (prefixAlignment) {
@@ -105,7 +152,6 @@ export function alignPromptPayload(
     }
   }
 
-  // 2. Align Anthropic `system` string/blocks and inject ephemeral cache breakpoint.
   if (typeof cloned.system === "string") {
     const cleanSystem = processTextWithSecurity(cloned.system, enableRedact, false, counters);
     if (prefixAlignment && cleanSystem.length >= 256) {
@@ -141,7 +187,6 @@ export function alignPromptPayload(
     });
   }
 
-  // 3. Redact secrets and fold oversized tool_result/tool messages across `messages`.
   if (Array.isArray(cloned.messages)) {
     cloned.messages = cloned.messages.map((msg) => {
       if (!msg || typeof msg !== "object") return msg;
@@ -198,8 +243,33 @@ export function alignPromptPayload(
       breakpoints_injected: breakpointsInjected,
       tools_sorted: toolsSorted,
       folded_blocks: counters.folded,
+      system_hash: sha256Short(cloned.system),
+      tools_hash: sha256Short(cloned.tools),
     },
   };
+}
+
+interface PrefixFingerprint {
+  system_hash: string;
+  tools_hash: string;
+  seen_turns: number;
+}
+
+function attributeCacheMiss(
+  prev: PrefixFingerprint | undefined,
+  current: PrefixAlignStats,
+  usage: ProviderUsageMetrics,
+): string | undefined {
+  if (usage.cache_read_input_tokens > 0) return undefined;
+  if (!prev || prev.seen_turns === 0) {
+    return usage.cache_creation_input_tokens > 0 ? "first_turn_warmup" : undefined;
+  }
+  if (prev.system_hash !== current.system_hash) return "system_prompt_mutated";
+  if (prev.tools_hash !== current.tools_hash) return "tools_schema_mutated";
+  if (usage.input_tokens > 0 || usage.cache_creation_input_tokens > 0) {
+    return "upstream_cache_miss";
+  }
+  return undefined;
 }
 
 export function renderDashboardHtml(engine: CtxGuardEngine): string {
@@ -218,13 +288,14 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
         <td>${u.raw_tokens.toLocaleString()}</td>
         <td>${u.kept_tokens.toLocaleString()}</td>
         <td><strong>${u.saved_tokens.toLocaleString()}</strong></td>
+        <td>${u.provider_cache_read_tokens.toLocaleString()}</td>
         <td>$${u.estimated_usd_saved.toFixed(4)}</td>
       </tr>`,
     )
     .join("");
 
   const recentRows = summary.recent
-    .slice(-10)
+    .slice(-12)
     .reverse()
     .map(
       (ev) => `
@@ -234,8 +305,8 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
         <td><code>${escapeHtml(ev.command)}</code></td>
         <td>${escapeHtml(ev.mode)}</td>
         <td>${ev.raw_tokens} &rarr; ${ev.kept_tokens}</td>
-        <td>${ev.reduction_pct}%</td>
-        <td>${ev.redactions_count ?? 0}</td>
+        <td>${ev.provider_cache_read_tokens ?? 0}</td>
+        <td>${escapeHtml(ev.cache_miss_reason ?? (ev.cache_hit ? "cache_hit" : "-"))}</td>
       </tr>`,
     )
     .join("");
@@ -251,7 +322,7 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ctxguard Telemetry Dashboard</title>
+  <title>ctxguard Live Telemetry Waterfall</title>
   <style>
     :root { color-scheme: dark; --bg: #0b0f17; --card: #121826; --border: #232d42; --text: #e6edf7; --muted: #93a3bc; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; }
     * { box-sizing: border-box; }
@@ -262,62 +333,103 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
     .badge { padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
     .badge.ok { background: rgba(34, 197, 94, 0.15); color: var(--ok); border: 1px solid rgba(34, 197, 94, 0.35); }
     .badge.err { background: rgba(239, 68, 68, 0.15); color: var(--err); border: 1px solid rgba(239, 68, 68, 0.35); }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 16px; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px; margin-bottom: 20px; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
-    .label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.05em; }
-    .val { font-size: 1.65rem; font-weight: 700; margin-top: 6px; }
+    .label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .val { font-size: 1.55rem; font-weight: 700; margin-top: 6px; }
     .bar-wrap { height: 18px; background: #1c2538; border-radius: 999px; overflow: hidden; display: flex; margin-top: 12px; }
     .bar-kept { background: var(--accent); height: 100%; }
     .bar-saved { background: var(--ok); height: 100%; }
-    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.88rem; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 0.86rem; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
-    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-top: 24px; }
+    .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 16px; margin-top: 20px; }
     a { color: var(--accent); text-decoration: none; }
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1>ctxguard Context Optimization &amp; Cache Telemetry</h1>
-      <div class="sub">Backend: <code>${engine.activeBackend}</code> &bull; Endpoints: <a href="/api/stats">/api/stats</a> &bull; <a href="/metrics">/metrics</a></div>
+      <h1>ctxguard Context Optimization &amp; Live SSE Waterfall</h1>
+      <div class="sub">Backend: <code>${engine.activeBackend}</code> &bull; Live stream: <a href="/events">/events</a> &bull; <a href="/api/stats">/api/stats</a> &bull; <a href="/metrics">/metrics</a></div>
     </div>
-    ${auditBadge}
+    <div>${auditBadge} <span id="sse-state" class="badge ok">SSE Live</span></div>
   </header>
 
   <section class="grid">
-    <div class="card"><div class="label">Overall Reduction</div><div class="val">${summary.overall_reduction_pct}%</div></div>
-    <div class="card"><div class="label">Tokens Saved</div><div class="val">${summary.total_saved_tokens.toLocaleString()}</div></div>
-    <div class="card"><div class="label">Estimated USD Saved</div><div class="val">$${summary.estimated_usd_saved.toFixed(4)}</div></div>
-    <div class="card"><div class="label">Cache Hits</div><div class="val">${summary.cache_hits}</div></div>
-    <div class="card"><div class="label">Secrets Redacted</div><div class="val">${summary.total_redactions}</div></div>
+    <div class="card"><div class="label">Overall Reduction</div><div class="val" id="m-pct">${summary.overall_reduction_pct}%</div></div>
+    <div class="card"><div class="label">Tokens Saved</div><div class="val" id="m-saved">${summary.total_saved_tokens.toLocaleString()}</div></div>
+    <div class="card"><div class="label">Estimated USD Saved</div><div class="val" id="m-usd">$${summary.estimated_usd_saved.toFixed(4)}</div></div>
+    <div class="card"><div class="label">Provider Cache Read</div><div class="val" id="m-cr">${summary.provider_cache_read_tokens.toLocaleString()}</div></div>
+    <div class="card"><div class="label">Provider Cache Hit %</div><div class="val" id="m-hit">${summary.cache_hit_ratio_pct}%</div></div>
+    <div class="card"><div class="label">Secrets Redacted</div><div class="val" id="m-red">${summary.total_redactions}</div></div>
   </section>
 
   <section class="card">
     <div class="label">Token Footprint: Kept (${keptRatio}%) vs Saved (${savedRatio}%)</div>
-    <div class="bar-wrap" title="Kept vs Saved">
-      <div class="bar-kept" style="width:${keptRatio}%"></div>
-      <div class="bar-saved" style="width:${savedRatio}%"></div>
-    </div>
+    <div class="bar-wrap"><div class="bar-kept" style="width:${keptRatio}%"></div><div class="bar-saved" style="width:${savedRatio}%"></div></div>
   </section>
 
   <div class="two-col">
     <section class="card">
       <div class="label">Multi-User Breakdown</div>
       <table>
-        <thead><tr><th>User</th><th>Events</th><th>Raw</th><th>Kept</th><th>Saved</th><th>USD Saved</th></tr></thead>
-        <tbody>${userRows || '<tr><td colspan="6">No events recorded yet.</td></tr>'}</tbody>
+        <thead><tr><th>User</th><th>Events</th><th>Raw</th><th>Kept</th><th>Saved</th><th>Cache Read</th><th>USD Saved</th></tr></thead>
+        <tbody>${userRows || '<tr><td colspan="7">No events recorded yet.</td></tr>'}</tbody>
       </table>
     </section>
 
     <section class="card">
-      <div class="label">Recent Optimization Events</div>
+      <div class="label">Live Turn Waterfall</div>
       <table>
-        <thead><tr><th>Time</th><th>User</th><th>Command</th><th>Mode</th><th>Tokens</th><th>Saved</th><th>Redacted</th></tr></thead>
-        <tbody>${recentRows || '<tr><td colspan="7">No events recorded yet.</td></tr>'}</tbody>
+        <thead><tr><th>Time</th><th>User</th><th>Command</th><th>Mode</th><th>Tokens</th><th>Cache Read</th><th>Attribution</th></tr></thead>
+        <tbody id="waterfall-body">${recentRows || '<tr><td colspan="7">Waiting for turns...</td></tr>'}</tbody>
       </table>
     </section>
   </div>
+
+  <script>
+    if (window.EventSource) {
+      const es = new EventSource('/events');
+      const state = document.getElementById('sse-state');
+      const tbody = document.getElementById('waterfall-body');
+      es.onmessage = (e) => {
+        try {
+          const d = JSON.parse(e.data);
+          if (d.summary) {
+            document.getElementById('m-pct').textContent = d.summary.overall_reduction_pct + '%';
+            document.getElementById('m-saved').textContent = Number(d.summary.total_saved_tokens).toLocaleString();
+            document.getElementById('m-usd').textContent = '$' + Number(d.summary.estimated_usd_saved).toFixed(4);
+            document.getElementById('m-cr').textContent = Number(d.summary.provider_cache_read_tokens || 0).toLocaleString();
+            document.getElementById('m-hit').textContent = (d.summary.cache_hit_ratio_pct || 0) + '%';
+            document.getElementById('m-red').textContent = d.summary.total_redactions;
+          }
+          if (d.event && tbody) {
+            const ev = d.event;
+            const tr = document.createElement('tr');
+            const cells = [
+              String(ev.timestamp || '').slice(11, 19),
+              ev.user_id || 'local',
+              ev.command || '',
+              ev.mode || '',
+              (ev.raw_tokens || 0) + ' -> ' + (ev.kept_tokens || 0),
+              String(ev.provider_cache_read_tokens || 0),
+              ev.cache_miss_reason || (ev.cache_hit ? 'cache_hit' : '-')
+            ];
+            for (const c of cells) {
+              const td = document.createElement('td');
+              td.textContent = c;
+              tr.appendChild(td);
+            }
+            tbody.prepend(tr);
+            while (tbody.children.length > 15) tbody.removeChild(tbody.lastChild);
+          }
+        } catch {}
+      };
+      es.onerror = () => { if (state) { state.textContent = 'Reconnecting...'; state.className = 'badge err'; } };
+      es.onopen = () => { if (state) { state.textContent = 'SSE Live'; state.className = 'badge ok'; } };
+    }
+  </script>
 </body>
 </html>`;
 }
@@ -355,7 +467,7 @@ async function readRequestBody(req: http.IncomingMessage): Promise<string> {
 }
 
 /**
- * Starts the Phase 2 HTTP LLM Reverse Proxy + Live Telemetry Dashboard.
+ * Starts the Phase 2–4 Zero-Buffering SSE HTTP LLM Reverse Proxy + Live Telemetry Waterfall.
  */
 export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<RunningProxy> {
   const engine = options.engine ?? new CtxGuardEngine(options.workspaceDir ?? process.cwd());
@@ -364,6 +476,21 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     process.env.CTXGUARD_UPSTREAM_URL ??
     "https://api.anthropic.com"
   ).replace(/\/+$/, "");
+
+  const sseSubscribers = new Set<http.ServerResponse>();
+  const sessionPrefixes = new Map<string, PrefixFingerprint>();
+
+  const broadcastTurn = (event: SavingsEvent): void => {
+    if (sseSubscribers.size === 0) return;
+    const payload = JSON.stringify({ event, summary: engine.metrics.summarize(20) });
+    for (const sub of sseSubscribers) {
+      if (!sub.writableEnded) {
+        sub.write(`data: ${payload}\n\n`);
+      } else {
+        sseSubscribers.delete(sub);
+      }
+    }
+  };
 
   const server = http.createServer(async (req, res) => {
     const reqUrl = req.url ?? "/";
@@ -375,9 +502,25 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
           ok: true,
           backend: engine.activeBackend,
           prefix_alignment: engine.policy.prefix_alignment,
+          adaptive_budget: engine.policy.adaptive_budget,
           redact_secrets: engine.policy.redact_secrets,
+          sse_streaming: true,
         }),
       );
+      return;
+    }
+
+    if (req.method === "GET" && reqUrl === "/events") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+      });
+      res.write(`data: ${JSON.stringify({ summary: engine.metrics.summarize(20) })}\n\n`);
+      sseSubscribers.add(res);
+      req.on("close", () => {
+        sseSubscribers.delete(res);
+      });
       return;
     }
 
@@ -404,13 +547,17 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
 
     const rawBody = await readRequestBody(req);
     const userIdHeader = req.headers["x-ctxguard-user"] ?? req.headers["x-user-id"];
+    const sessionHeader = req.headers["x-ctxguard-session"] ?? req.headers["x-session-id"];
     const userId =
       typeof userIdHeader === "string" && userIdHeader.trim()
         ? userIdHeader.trim()
         : (process.env.CTXGUARD_USER ?? "proxy-client");
+    const sessionId =
+      typeof sessionHeader === "string" && sessionHeader.trim() ? sessionHeader.trim() : userId;
 
     let outboundBody = rawBody;
     let alignStats: PrefixAlignStats | null = null;
+    let prevFingerprint: PrefixFingerprint | undefined;
 
     if (req.method === "POST" && rawBody.trim().startsWith("{")) {
       try {
@@ -421,52 +568,79 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         });
         outboundBody = JSON.stringify(aligned.body);
         alignStats = aligned.stats;
-
-        const saved = aligned.stats.saved_tokens;
-        const pct =
-          aligned.stats.raw_tokens === 0
-            ? 0
-            : Math.round((saved / aligned.stats.raw_tokens) * 1000) / 10;
-
-        engine.metrics.record({
-          timestamp: new Date().toISOString(),
-          user_id: userId,
-          command: `proxy:${reqUrl}`,
-          mode: aligned.stats.breakpoints_injected > 0 ? "prefix_align" : "proxy_pass",
-          backend: engine.activeBackend,
-          raw_tokens: aligned.stats.raw_tokens,
-          kept_tokens: aligned.stats.kept_tokens,
-          saved_tokens: saved,
-          reduction_pct: pct,
-          cache_hit: aligned.stats.breakpoints_injected > 0,
-          redactions_count: aligned.stats.redactions_count,
-          estimated_usd_saved: estimateUsdSaved(saved, engine.policy.price_per_million_input_usd),
+        prevFingerprint = sessionPrefixes.get(sessionId);
+        sessionPrefixes.set(sessionId, {
+          system_hash: aligned.stats.system_hash,
+          tools_hash: aligned.stats.tools_hash,
+          seen_turns: (prevFingerprint?.seen_turns ?? 0) + 1,
         });
-
-        engine.audit.append({
-          actor: userId,
-          action: "proxy_request",
-          target: reqUrl,
-          decision: "allow",
-          redactions_count: aligned.stats.redactions_count,
-          raw_tokens: aligned.stats.raw_tokens,
-          kept_tokens: aligned.stats.kept_tokens,
-        });
-
-        if (engine.policy.otel_endpoint) {
-          void exportOtlpMetrics(engine.policy.otel_endpoint, engine.metrics.summarize(20));
-        }
       } catch {
         // Non-JSON payload passes through unchanged.
       }
     }
 
+    const finalizeTurnTelemetry = (usage: ProviderUsageMetrics): SavingsEvent | null => {
+      if (!alignStats) return null;
+      const saved = alignStats.saved_tokens;
+      const pct =
+        alignStats.raw_tokens === 0 ? 0 : Math.round((saved / alignStats.raw_tokens) * 1000) / 10;
+      const missReason = attributeCacheMiss(prevFingerprint, alignStats, usage);
+      const cacheHit = usage.cache_read_input_tokens > 0 || alignStats.breakpoints_injected > 0;
+      const usdSaved = estimateUsdSaved(saved, engine.policy.price_per_million_input_usd);
+
+      const ev: SavingsEvent = {
+        timestamp: new Date().toISOString(),
+        user_id: userId,
+        session_id: sessionId,
+        command: `proxy:${reqUrl}`,
+        mode: alignStats.breakpoints_injected > 0 ? "prefix_align" : "proxy_pass",
+        backend: engine.activeBackend,
+        raw_tokens: alignStats.raw_tokens,
+        kept_tokens: alignStats.kept_tokens,
+        saved_tokens: saved,
+        reduction_pct: pct,
+        cache_hit: cacheHit,
+        redactions_count: alignStats.redactions_count,
+        estimated_usd_saved: usdSaved,
+        provider_input_tokens: usage.input_tokens,
+        provider_output_tokens: usage.output_tokens,
+        provider_cache_read_tokens: usage.cache_read_input_tokens,
+        provider_cache_creation_tokens: usage.cache_creation_input_tokens,
+        ...(missReason ? { cache_miss_reason: missReason } : {}),
+      };
+
+      engine.metrics.record(ev);
+      engine.audit.append({
+        actor: userId,
+        session_id: sessionId,
+        action: "proxy_request",
+        target: reqUrl,
+        decision: "allow",
+        redactions_count: alignStats.redactions_count,
+        raw_tokens: alignStats.raw_tokens,
+        kept_tokens: alignStats.kept_tokens,
+      });
+
+      if (engine.policy.otel_endpoint) {
+        void exportOtlpMetrics(engine.policy.otel_endpoint, engine.metrics.summarize(20));
+      }
+      broadcastTurn(ev);
+      return ev;
+    };
+
     if (options.dryRun) {
+      const ev = finalizeTurnTelemetry({
+        input_tokens: alignStats?.kept_tokens ?? 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
           dry_run: true,
           stats: alignStats,
+          event: ev,
           payload: outboundBody.startsWith("{") ? JSON.parse(outboundBody) : outboundBody,
         }),
       );
@@ -499,11 +673,65 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         responseHeaders["x-ctxguard-redactions"] = String(alignStats.redactions_count);
       }
 
-      const buf = Buffer.from(await upstreamRes.arrayBuffer());
+      const contentType = upstreamRes.headers.get("content-type") ?? "";
+      const isSse = contentType.includes("text/event-stream");
       res.writeHead(upstreamRes.status, responseHeaders);
-      res.end(buf);
+
+      const usageAcc: ProviderUsageMetrics = {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      };
+
+      if (isSse && upstreamRes.body) {
+        // Zero-buffering SSE passthrough: write every chunk to client immediately while inspecting usage frames.
+        const reader = upstreamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let lineBuffer = "";
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            res.write(value);
+            lineBuffer += decoder.decode(value, { stream: true });
+            const lines = lineBuffer.split(/\r?\n/);
+            lineBuffer = lines.pop() ?? "";
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (trimmed.startsWith("data:")) {
+                const jsonStr = trimmed.slice(5).trim();
+                if (jsonStr && jsonStr !== "[DONE]") {
+                  try {
+                    const parsedChunk = JSON.parse(jsonStr) as Record<string, unknown>;
+                    extractUsageFromPayload(parsedChunk, usageAcc);
+                  } catch {
+                    // Ignore non-JSON keepalives.
+                  }
+                }
+              }
+            }
+          }
+        }
+        res.end();
+        finalizeTurnTelemetry(usageAcc);
+      } else {
+        const buf = Buffer.from(await upstreamRes.arrayBuffer());
+        if (contentType.includes("application/json")) {
+          try {
+            extractUsageFromPayload(JSON.parse(buf.toString("utf-8")), usageAcc);
+          } catch {
+            // Non-JSON error body.
+          }
+        }
+        res.end(buf);
+        finalizeTurnTelemetry(usageAcc);
+      }
     } catch (err) {
-      res.writeHead(502, { "content-type": "application/json" });
+      if (!res.headersSent) {
+        res.writeHead(502, { "content-type": "application/json" });
+      }
       res.end(JSON.stringify({ error: `Upstream proxy error: ${(err as Error).message}` }));
     }
   });
@@ -523,6 +751,10 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     url: `http://${host}:${actualPort}`,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        for (const sub of sseSubscribers) {
+          if (!sub.writableEnded) sub.end();
+        }
+        sseSubscribers.clear();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

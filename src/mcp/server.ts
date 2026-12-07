@@ -132,9 +132,13 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
 
   server.tool(
     "ctx_exec",
-    "Execute a workspace command through the ctxguard shell proxy: strips ANSI/spinner/test noise, deduplicates repeated lines, and enforces a token budget.",
+    "Execute a workspace command through the ctxguard shell proxy: strips ANSI/spinner/test noise, deduplicates repeated lines, checks loop circuit breakers, and enforces a token budget.",
     {
       command: z.string().describe("Shell command to execute inside workspace"),
+      session_id: z
+        .string()
+        .optional()
+        .describe("Session identifier for loop circuit breaking and turn budgeting"),
       max_tokens: z
         .number()
         .int()
@@ -148,10 +152,12 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
         .optional()
         .describe("Command timeout in milliseconds (default: 30000)"),
     },
-    async ({ command, max_tokens, timeout_ms }) => {
+    async ({ command, session_id, max_tokens, timeout_ms }) => {
+      const sid = session_id ?? "mcp";
       const policyDecision = engine.checkCommandPolicy(command);
       if (!policyDecision.allowed) {
         engine.recordAudit({
+          session_id: sid,
           action: "mcp:exec",
           target: command,
           decision: "deny",
@@ -161,6 +167,30 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
             {
               type: "text",
               text: `[ctxguard sandbox blocked] ${policyDecision.reason ?? command}`,
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      const breaker = engine.circuit.canExecuteCommand(
+        sid,
+        command,
+        engine.policy.max_identical_failures,
+        engine.policy.max_session_tokens,
+      );
+      if (breaker.tripped) {
+        engine.recordAudit({
+          session_id: sid,
+          action: "mcp:circuit_breaker",
+          target: command,
+          decision: "deny",
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[ctxguard circuit-breaker] ${breaker.reason ?? "Runaway failure loop detected"}`,
             },
           ],
           isError: true,
@@ -197,8 +227,24 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
       );
 
       const combined = [execResult.stdout, execResult.stderr].filter(Boolean).join("\n");
-      const compacted = await engine.compactLog(combined, cap, `mcp:exec:${command}`);
+      const compacted = await engine.compactLog(
+        combined,
+        cap,
+        `mcp:exec:${command}`,
+        undefined,
+        sid,
+      );
+      const outcomeCheck = engine.circuit.recordCommandOutcome(
+        sid,
+        command,
+        execResult.code,
+        compacted.output,
+        compacted.kept_tokens,
+        engine.policy.max_identical_failures,
+        engine.policy.max_session_tokens,
+      );
       engine.recordAudit({
+        session_id: sid,
         action: "mcp:exec",
         target: command,
         decision: "allow",
@@ -206,7 +252,10 @@ export function createCtxGuardMcpServer(workspaceDir = process.cwd()): {
         raw_tokens: compacted.raw_tokens,
         kept_tokens: compacted.kept_tokens,
       });
-      const text = `exit_code=${execResult.code}\n${compacted.output}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%) redacted=${compacted.redactions_count ?? 0}]`;
+      const escalationNote = outcomeCheck.tripped
+        ? `\n[ctxguard circuit-breaker warning] ${outcomeCheck.reason}`
+        : "";
+      const text = `exit_code=${execResult.code}\n${compacted.output}${escalationNote}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%) redacted=${compacted.redactions_count ?? 0}]`;
 
       return {
         content: [{ type: "text", text }],

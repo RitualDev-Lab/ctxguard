@@ -44,6 +44,11 @@ export class SavingsMetricsStore {
         cache_hits: 0,
         total_redactions: 0,
         estimated_usd_saved: 0,
+        provider_cache_read_tokens: 0,
+        provider_cache_creation_tokens: 0,
+        provider_input_tokens: 0,
+        provider_output_tokens: 0,
+        cache_hit_ratio_pct: 0,
         by_user: [],
         recent: [],
       };
@@ -62,6 +67,10 @@ export class SavingsMetricsStore {
     let hits = 0;
     let redactions = 0;
     let usdTotal = 0;
+    let pCacheRead = 0;
+    let pCacheCreate = 0;
+    let pInput = 0;
+    let pOutput = 0;
 
     for (const line of lines) {
       try {
@@ -71,11 +80,19 @@ export class SavingsMetricsStore {
         const evKept = parsed.kept_tokens || 0;
         const evSaved = parsed.saved_tokens || 0;
         const evUsd = parsed.estimated_usd_saved ?? estimateUsdSaved(evSaved);
+        const evCacheRead = parsed.provider_cache_read_tokens || 0;
+        const evCacheCreate = parsed.provider_cache_creation_tokens || 0;
+        const evInput = parsed.provider_input_tokens || 0;
+        const evOutput = parsed.provider_output_tokens || 0;
 
         raw += evRaw;
         kept += evKept;
         saved += evSaved;
         usdTotal += evUsd;
+        pCacheRead += evCacheRead;
+        pCacheCreate += evCacheCreate;
+        pInput += evInput;
+        pOutput += evOutput;
         if (parsed.cache_hit) hits += 1;
         redactions += parsed.redactions_count || 0;
 
@@ -87,11 +104,15 @@ export class SavingsMetricsStore {
           kept_tokens: 0,
           saved_tokens: 0,
           estimated_usd_saved: 0,
+          provider_cache_read_tokens: 0,
+          provider_cache_creation_tokens: 0,
         };
         u.events += 1;
         u.raw_tokens += evRaw;
         u.kept_tokens += evKept;
         u.saved_tokens += evSaved;
+        u.provider_cache_read_tokens += evCacheRead;
+        u.provider_cache_creation_tokens += evCacheCreate;
         u.estimated_usd_saved = Math.round((u.estimated_usd_saved + evUsd) * 1_000_000) / 1_000_000;
         userMap.set(uid, u);
       } catch {
@@ -100,6 +121,10 @@ export class SavingsMetricsStore {
     }
 
     const overall = raw === 0 ? 0 : Math.round((saved / raw) * 1000) / 10;
+    const totalProviderPrompt = pCacheRead + pCacheCreate + pInput;
+    const cacheHitRatioPct =
+      totalProviderPrompt === 0 ? 0 : Math.round((pCacheRead / totalProviderPrompt) * 1000) / 10;
+
     return {
       total_events: events.length,
       total_raw_tokens: raw,
@@ -109,6 +134,11 @@ export class SavingsMetricsStore {
       cache_hits: hits,
       total_redactions: redactions,
       estimated_usd_saved: Math.round(usdTotal * 1_000_000) / 1_000_000,
+      provider_cache_read_tokens: pCacheRead,
+      provider_cache_creation_tokens: pCacheCreate,
+      provider_input_tokens: pInput,
+      provider_output_tokens: pOutput,
+      cache_hit_ratio_pct: cacheHitRatioPct,
       by_user: Array.from(userMap.values()),
       recent: events.slice(-limit),
     };

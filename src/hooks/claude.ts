@@ -54,10 +54,11 @@ export async function processClaudeHook(
 
   if (eventName === "PreToolUse" && toolName === "Bash") {
     const cmd = typeof input.command === "string" ? input.command : "";
+    const sid = payload.session_id ?? "claude-hook";
     const cmdDecision = engine.checkCommandPolicy(cmd);
     if (!cmdDecision.allowed) {
       engine.recordAudit({
-        session_id: payload.session_id,
+        session_id: sid,
         action: "hook:pre:bash",
         target: cmd,
         decision: "deny",
@@ -71,14 +72,39 @@ export async function processClaudeHook(
         },
       };
     }
+
+    const breaker = engine.circuit.canExecuteCommand(
+      sid,
+      cmd,
+      engine.policy.max_identical_failures,
+      engine.policy.max_session_tokens,
+    );
+    if (breaker.tripped) {
+      engine.recordAudit({
+        session_id: sid,
+        action: "hook:pre:circuit_breaker",
+        target: cmd,
+        decision: "deny",
+      });
+      return {
+        continue: false,
+        hookSpecificOutput: {
+          hookEventName: "PreToolUse",
+          permissionDecision: "deny",
+          additionalContext: breaker.reason ?? "Retry-loop circuit breaker tripped",
+        },
+      };
+    }
+
     if (shouldWrapBashCommand(cmd)) {
+      const sessionFlag = payload.session_id ? `--session ${payload.session_id} ` : "";
       return {
         hookSpecificOutput: {
           hookEventName: "PreToolUse",
           permissionDecision: "allow",
           updatedInput: {
             ...input,
-            command: `ctxguard wrap --max-tokens 2000 -- ${cmd}`,
+            command: `ctxguard wrap ${sessionFlag}--max-tokens 2000 -- ${cmd}`,
           },
         },
       };

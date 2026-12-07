@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -11,10 +12,46 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RitualDev-Lab/ctxguard/go-proxy/internal/align"
 )
+
+type sseBroker struct {
+	mu      sync.Mutex
+	clients map[chan []byte]struct{}
+}
+
+func newSseBroker() *sseBroker {
+	return &sseBroker{clients: make(map[chan []byte]struct{})}
+}
+
+func (b *sseBroker) subscribe() chan []byte {
+	ch := make(chan []byte, 32)
+	b.mu.Lock()
+	b.clients[ch] = struct{}{}
+	b.mu.Unlock()
+	return ch
+}
+
+func (b *sseBroker) unsubscribe(ch chan []byte) {
+	b.mu.Lock()
+	delete(b.clients, ch)
+	close(ch)
+	b.mu.Unlock()
+}
+
+func (b *sseBroker) publish(payload []byte) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for ch := range b.clients {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+}
 
 func main() {
 	listenAddr := flag.String("listen", ":4871", "HTTP listen address")
@@ -29,6 +66,7 @@ func main() {
 	}
 
 	registry := align.NewMetricsRegistry(3.0)
+	broker := newSseBroker()
 	auditSecret := envOr("CTXGUARD_AUDIT_SECRET", "ctxguard-local-dev-hmac-key")
 	client := &http.Client{Timeout: 120 * time.Second}
 
@@ -40,8 +78,41 @@ func main() {
 			"engine":           "ctxguard-go-proxy",
 			"prefix_alignment": *prefixAlign,
 			"redact_secrets":   *redactSecrets,
+			"sse_streaming":    true,
 			"upstream":         upstreamURL.String(),
 		})
+	})
+
+	mux.HandleFunc("/events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+
+		initBytes, _ := json.Marshal(map[string]any{"summary": registry.Snapshot()})
+		_, _ = w.Write([]byte("data: "))
+		_, _ = w.Write(initBytes)
+		_, _ = w.Write([]byte("\n\n"))
+		flusher.Flush()
+
+		ch := broker.subscribe()
+		defer broker.unsubscribe(ch)
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-ch:
+				_, _ = w.Write([]byte("data: "))
+				_, _ = w.Write(msg)
+				_, _ = w.Write([]byte("\n\n"))
+				flusher.Flush()
+			}
+		}
 	})
 
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
@@ -62,22 +133,17 @@ func main() {
 		}
 		_ = r.Body.Close()
 
-		userID := r.Header.Get("X-CtxGuard-User")
-		if userID == "" {
-			userID = r.Header.Get("X-User-Id")
-		}
-		if userID == "" {
-			userID = "proxy-client"
-		}
+		userID := firstNonEmpty(r.Header.Get("X-CtxGuard-User"), r.Header.Get("X-User-Id"), "proxy-client")
+		sessionID := firstNonEmpty(r.Header.Get("X-CtxGuard-Session"), r.Header.Get("X-Session-Id"), userID)
 
 		outbound := bodyBytes
 		var stats align.PayloadStats
-		var auditSig string
+		hasStats := false
 		if r.Method == http.MethodPost && strings.HasPrefix(strings.TrimSpace(string(bodyBytes)), "{") {
 			if aligned, st, aErr := align.AlignAndRedactPayload(bodyBytes, *prefixAlign, *redactSecrets); aErr == nil {
 				outbound = aligned
 				stats = st
-				auditSig = registry.Record(userID, stats, auditSecret)
+				hasStats = true
 			}
 		}
 
@@ -111,12 +177,50 @@ func main() {
 				w.Header().Add(k, v)
 			}
 		}
-		if stats.RawTokens > 0 {
+		if hasStats {
 			w.Header().Set("X-CtxGuard-Saved-Tokens", strconv.Itoa(stats.SavedTokens))
-			w.Header().Set("X-CtxGuard-Audit-HMAC", auditSig)
+			w.Header().Set("X-CtxGuard-Redactions", strconv.Itoa(stats.RedactionsCount))
 		}
 		w.WriteHeader(upRes.StatusCode)
-		_, _ = io.Copy(w, upRes.Body)
+
+		var usage align.ProviderUsage
+		ct := upRes.Header.Get("Content-Type")
+		if strings.Contains(ct, "text/event-stream") {
+			flusher, hasFlush := w.(http.Flusher)
+			reader := bufio.NewReader(upRes.Body)
+			for {
+				line, readErr := reader.ReadBytes('\n')
+				if len(line) > 0 {
+					_, _ = w.Write(line)
+					if hasFlush {
+						flusher.Flush()
+					}
+					trimmed := strings.TrimSpace(string(line))
+					if strings.HasPrefix(trimmed, "data:") {
+						jsonStr := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+						if jsonStr != "" && jsonStr != "[DONE]" {
+							align.ExtractUsageFromJSONChunk([]byte(jsonStr), &usage)
+						}
+					}
+				}
+				if readErr != nil {
+					break
+				}
+			}
+		} else {
+			resBytes, _ := io.ReadAll(upRes.Body)
+			_, _ = w.Write(resBytes)
+			if strings.Contains(ct, "application/json") {
+				align.ExtractUsageFromJSONChunk(resBytes, &usage)
+			}
+		}
+
+		if hasStats {
+			_, ev := registry.Record(userID, sessionID, "proxy:"+r.URL.Path, stats, usage, auditSecret)
+			if msg, mErr := json.Marshal(map[string]any{"event": ev, "summary": registry.Snapshot()}); mErr == nil {
+				broker.publish(msg)
+			}
+		}
 	})
 
 	log.Printf("ctxguard Go LLM reverse proxy listening on %s -> %s", *listenAddr, upstreamURL.String())
@@ -130,4 +234,13 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

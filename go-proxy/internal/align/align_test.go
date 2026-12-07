@@ -79,14 +79,35 @@ func TestAlignRedactsSecretsAndFoldsToolResults(t *testing.T) {
 	}
 }
 
-func TestMetricsRegistryRecordsPerUserAndPrometheus(t *testing.T) {
+func TestExtractUsageAndCacheMissAttribution(t *testing.T) {
+	var usage ProviderUsage
+	ExtractUsageFromJSONChunk([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":400,"cache_creation_input_tokens":1200,"cache_read_input_tokens":0}}}`), &usage)
+	ExtractUsageFromJSONChunk([]byte(`{"type":"message_delta","usage":{"output_tokens":95,"cache_read_input_tokens":0}}`), &usage)
+
+	if usage.CacheCreationTokens != 1200 || usage.OutputTokens != 95 {
+		t.Fatalf("unexpected extracted usage: %+v", usage)
+	}
+
 	reg := NewMetricsRegistry(3.0)
-	sig := reg.Record("alice", PayloadStats{RawTokens: 10000, KeptTokens: 2000, SavedTokens: 8000, RedactionsCount: 2}, "test-secret")
+	sig, ev1 := reg.Record("alice", "s1", "/v1/messages", PayloadStats{
+		RawTokens: 2000, KeptTokens: 1600, SavedTokens: 400, SystemHash: "sysA", ToolsHash: "toolsA",
+	}, usage, "test-secret")
 	if len(sig) != 64 {
 		t.Fatalf("expected 64-char sha256 hmac, got %d", len(sig))
 	}
+	if ev1.CacheMissReason != "first_turn_warmup" {
+		t.Fatalf("expected first_turn_warmup, got %s", ev1.CacheMissReason)
+	}
+
+	_, ev2 := reg.Record("alice", "s1", "/v1/messages", PayloadStats{
+		RawTokens: 2000, KeptTokens: 1600, SavedTokens: 400, SystemHash: "sysB", ToolsHash: "toolsA",
+	}, usage, "test-secret")
+	if ev2.CacheMissReason != "system_prompt_mutated" {
+		t.Fatalf("expected system_prompt_mutated, got %s", ev2.CacheMissReason)
+	}
+
 	prom := reg.PrometheusText()
-	if !strings.Contains(prom, `ctxguard_user_saved_tokens_total{user="alice"} 8000`) {
-		t.Fatalf("missing per-user prometheus metric:\n%s", prom)
+	if !strings.Contains(prom, "ctxguard_provider_cache_creation_tokens_total 2400") {
+		t.Fatalf("missing cache creation prometheus metric:\n%s", prom)
 	}
 }

@@ -64,8 +64,15 @@ npx @ritualdev-lab/ctxguard init --policy
 npx @ritualdev-lab/ctxguard audit verify
 ```
 
-### 5. Inspect Multi-User Telemetry & Estimated USD Saved
+### 5. Benchmark Savings, Check Health & Inspect Live Telemetry
 ```bash
+# Replay a recorded .jsonl session (or --sample) to prove cache-read & USD savings
+npx @ritualdev-lab/ctxguard bench --sample
+
+# Diagnose native Rust/Go binaries, hooks, policy & HMAC audit chain
+npx @ritualdev-lab/ctxguard doctor
+
+# View cumulative savings, upstream provider cache_read ratio & USD saved
 npx @ritualdev-lab/ctxguard stats
 ```
 
