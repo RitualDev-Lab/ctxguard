@@ -1,0 +1,38 @@
+name: 🔒 Security Report or Redaction Bypass
+description: Report a pre-ingestion secret redaction miss, TOML policy bypass, or proxy isolation issue using synthetic tokens only.
+title: "[SECURITY]: "
+labels: ["security", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Responsible Disclosure
+        For high-severity vulnerabilities, please use [GitHub Private Security Advisories](https://github.com/RitualDev-Lab/ctxguard/security/advisories/new) or review [SECURITY.md](../../SECURITY.md).
+        **Never paste real API keys, tokens, or `.env` secrets in public issues.** Use synthetic dummy strings only.
+  - type: dropdown
+    id: vector
+    attributes:
+      label: Security Vector
+      options:
+        - Pre-ingestion Secret Redaction Miss (synthetic token slipped through)
+        - TOML Sandbox Policy / Symlink Containment Bypass
+        - HTTP LLM Proxy Bearer Auth or Tenant Isolation Issue
+        - Indirect Prompt Injection Sanitization Gap
+        - HMAC-SHA256 Audit Ledger Verification Issue
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction (Synthetic Dummy Tokens Only)
+      placeholder: |
+        Command: npx @ritualdev-lab/ctxguard wrap -- echo "DUMMY_KEY_..."
+        Expected: Redacted before prompt/stdout output
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Security Impact & Suggested Fix
+    validations:
+      required: true

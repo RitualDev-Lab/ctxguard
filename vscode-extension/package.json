@@ -9,7 +9,17 @@
   "bugs": {
     "url": "https://github.com/RitualDev-Lab/ctxguard/issues"
   },
-  "keywords": ["ctxguard", "mcp", "tokens", "prompt-cache", "security", "telemetry"],
+  "keywords": [
+    "ctxguard",
+    "mcp",
+    "context-optimization",
+    "tokens",
+    "prompt-cache",
+    "tree-sitter",
+    "security",
+    "telemetry",
+    "ai-agents"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/RitualDev-Lab/ctxguard.git"

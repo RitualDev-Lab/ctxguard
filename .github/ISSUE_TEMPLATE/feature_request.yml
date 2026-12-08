@@ -1,0 +1,24 @@
+name: 💡 Feature Request
+description: Propose a new Tree-sitter grammar, IDE integration, proxy optimization, or MCP tool.
+title: "[FEAT]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the agent workflow bottleneck, token waste, or missing capability.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI flag, MCP tool, proxy behavior, or language support you'd like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: target-stack
+    attributes:
+      label: Target IDE / LLM Provider / Language
+      description: e.g., Claude Code, Cursor, Windsurf, Codex CLI, Anthropic `/v1/messages`, OpenAI, Kotlin, Elixir.
