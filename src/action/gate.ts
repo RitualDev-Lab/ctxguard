@@ -1,8 +1,11 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { CtxGuardEngine } from "../core/engine.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
+
+export const PR_COMMENT_MARKER = "<!-- ctxguard-ci-gate -->";
 
 export interface CiGateViolation {
   kind: "oversized_blob" | "policy_denied" | "audit_tampered";
@@ -16,6 +19,8 @@ export interface CiGateOptions {
   maxBlobKb?: number;
   maxLogTokens?: number;
   failOnViolation?: boolean;
+  changedOnly?: boolean;
+  baseRef?: string;
 }
 
 export interface CiGateResult {
@@ -62,6 +67,65 @@ function walkWorkspaceFiles(dir: string, root: string, out: string[] = []): stri
   return out;
 }
 
+function isValidGitRef(ref: string): boolean {
+  return (
+    ref.length > 0 &&
+    ref.length <= 256 &&
+    !ref.startsWith("-") &&
+    !/\s|\.\./.test(ref) &&
+    /^[A-Za-z0-9._\/@^~+-]+$/.test(ref)
+  );
+}
+
+function getChangedFiles(workspaceDir: string, baseRef?: string): string[] | null {
+  const candidates = [
+    baseRef?.trim() || "",
+    process.env.GITHUB_BASE_REF ? `origin/${process.env.GITHUB_BASE_REF.trim()}` : "",
+    "HEAD~1",
+  ].filter(Boolean);
+
+  for (const ref of candidates) {
+    if (!isValidGitRef(ref)) {
+      throw new Error(`Invalid baseRef for git diff: '${ref}'`);
+    }
+    try {
+      const out = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", ref, "HEAD"], {
+        cwd: workspaceDir,
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      return out
+        .split(/\r?\n/)
+        .map((line) => line.trim().replace(/\\/g, "/"))
+        .filter((rel) => {
+          if (!rel) return false;
+          const parts = rel.split("/");
+          if (parts.some((seg) => GATE_IGNORE_DIRS.has(seg))) return false;
+          const abs = path.join(workspaceDir, rel);
+          return fs.existsSync(abs) && fs.statSync(abs).isFile();
+        });
+    } catch {
+      // Try next fallback ref
+    }
+  }
+  return null;
+}
+
+export function formatGitHubAnnotations(violations: CiGateViolation[]): string[] {
+  const escapeProp = (s: string) =>
+    s
+      .replace(/%/g, "%25")
+      .replace(/\r/g, "%0D")
+      .replace(/\n/g, "%0A")
+      .replace(/:/g, "%3A")
+      .replace(/,/g, "%2C");
+  const escapeData = (s: string) =>
+    s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  return violations.map(
+    (v) => `::error file=${escapeProp(v.target)}::[ctxguard:${v.kind}] ${escapeData(v.detail)}`,
+  );
+}
+
 /**
  * Evaluates workspace compliance against ctxguard policy & blob thresholds,
  * and compacts noisy failing CI logs into a high-signal PR Markdown report.
@@ -71,6 +135,7 @@ export async function evaluateCiGate(options: CiGateOptions = {}): Promise<CiGat
   const maxBlobBytes = (options.maxBlobKb ?? 512) * 1024;
   const maxLogTokens = options.maxLogTokens ?? 1500;
   const failOnViolation = options.failOnViolation ?? true;
+  const changedOnly = options.changedOnly ?? false;
 
   const engine = new CtxGuardEngine(workspaceDir);
   const violations: CiGateViolation[] = [];
@@ -79,6 +144,7 @@ export async function evaluateCiGate(options: CiGateOptions = {}): Promise<CiGat
   let logKeptTokens = 0;
   let logReductionPct = 0;
   let compactedLogText = "";
+  let scannedScope: "diff" | "workspace" = "workspace";
 
   try {
     if (options.logPath) {
@@ -93,7 +159,9 @@ export async function evaluateCiGate(options: CiGateOptions = {}): Promise<CiGat
       }
     }
 
-    const files = walkWorkspaceFiles(workspaceDir, workspaceDir);
+    const diffFiles = changedOnly ? getChangedFiles(workspaceDir, options.baseRef) : null;
+    if (diffFiles !== null) scannedScope = "diff";
+    const files = diffFiles ?? walkWorkspaceFiles(workspaceDir, workspaceDir);
     for (const rel of files) {
       const abs = path.join(workspaceDir, rel);
       const base = path.basename(rel);
@@ -134,9 +202,10 @@ export async function evaluateCiGate(options: CiGateOptions = {}): Promise<CiGat
     const passed = !failOnViolation || violations.length === 0;
 
     const mdLines: string[] = [
+      PR_COMMENT_MARKER,
       "## ctxguard CI Context & Security Gate",
       "",
-      `- **Status**: ${passed ? "PASSED" : `FAILED (${violations.length} violation(s))`}`,
+      `- **Status**: ${passed ? "PASSED" : `FAILED (${violations.length} violation(s))`} | **Scope**: ${scannedScope === "diff" ? `changed files (${files.length})` : `workspace (${files.length} files)`}`,
       `- **Blob Threshold**: ${Math.round(maxBlobBytes / 1024)} KB | **Policy Enforcement**: ${engine.policy.enforce_sandbox ? "enabled" : "disabled"}`,
     ];
 
@@ -178,23 +247,72 @@ export async function evaluateCiGate(options: CiGateOptions = {}): Promise<CiGat
   }
 }
 
-async function postOrUpdatePrComment(
+export async function postOrUpdatePrComment(
   token: string,
   repoSlug: string,
   prNumber: string,
   bodyMarkdown: string,
-): Promise<void> {
-  const url = `https://api.github.com/repos/${repoSlug}/issues/${prNumber}/comments`;
-  await fetch(url, {
+  apiBaseUrl = "https://api.github.com",
+): Promise<{ action: "created" | "updated"; commentId?: number }> {
+  let base = apiBaseUrl;
+  while (base.endsWith("/")) {
+    base = base.slice(0, -1);
+  }
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const body = bodyMarkdown.includes(PR_COMMENT_MARKER)
+    ? bodyMarkdown
+    : `${PR_COMMENT_MARKER}\n${bodyMarkdown}`;
+
+  let existingCommentId: number | undefined;
+  try {
+    const listUrl = `${base}/repos/${repoSlug}/issues/${prNumber}/comments?per_page=100`;
+    const listRes = await fetch(listUrl, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (listRes.ok) {
+      const comments = (await listRes.json()) as Array<{ id: number; body?: string }>;
+      const match = comments.find(
+        (c) => typeof c.body === "string" && c.body.includes(PR_COMMENT_MARKER),
+      );
+      if (match) existingCommentId = match.id;
+    }
+  } catch {
+    // Fall back to creating a new comment if lookup fails
+  }
+
+  if (existingCommentId !== undefined) {
+    const patchUrl = `${base}/repos/${repoSlug}/issues/comments/${existingCommentId}`;
+    const patchRes = await fetch(patchUrl, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ body }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!patchRes.ok) {
+      throw new Error(`Failed to update PR comment ${existingCommentId}: HTTP ${patchRes.status}`);
+    }
+    return { action: "updated", commentId: existingCommentId };
+  }
+
+  const createUrl = `${base}/repos/${repoSlug}/issues/${prNumber}/comments`;
+  const createRes = await fetch(createUrl, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github+json",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ body: bodyMarkdown }),
+    headers,
+    body: JSON.stringify({ body }),
     signal: AbortSignal.timeout(8000),
   });
+  if (!createRes.ok) {
+    throw new Error(`Failed to create PR comment: HTTP ${createRes.status}`);
+  }
+  const created = (await createRes.json().catch(() => ({}))) as { id?: number };
+  return { action: "created", commentId: created.id };
 }
 
 async function runAsGitHubAction(): Promise<void> {
@@ -204,6 +322,9 @@ async function runAsGitHubAction(): Promise<void> {
   const maxLogTokens = Number.parseInt(process.env["INPUT_MAX-LOG-TOKENS"] ?? "1500", 10) || 1500;
   const failOnViolation =
     (process.env["INPUT_FAIL-ON-VIOLATION"] ?? "true").toLowerCase() !== "false";
+  const changedOnly = (process.env["INPUT_CHANGED-ONLY"] ?? "false").toLowerCase() === "true";
+  const baseRef = process.env["INPUT_BASE-REF"] || undefined;
+  const annotate = (process.env.INPUT_ANNOTATE ?? "true").toLowerCase() !== "false";
 
   const result = await evaluateCiGate({
     workspaceDir,
@@ -211,7 +332,15 @@ async function runAsGitHubAction(): Promise<void> {
     maxBlobKb,
     maxLogTokens,
     failOnViolation,
+    changedOnly,
+    baseRef,
   });
+
+  if (annotate && result.violations.length > 0) {
+    for (const line of formatGitHubAnnotations(result.violations)) {
+      console.log(line);
+    }
+  }
 
   const stepSummary = process.env.GITHUB_STEP_SUMMARY;
   if (stepSummary) {

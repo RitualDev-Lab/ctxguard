@@ -1034,6 +1034,102 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     } finally {
       fs.rmSync(gateDir, { recursive: true, force: true });
     }
+
+    // Verify sticky PR comment creation/update, changed-only git diff scoping, and annotations
+    const { formatGitHubAnnotations, postOrUpdatePrComment, PR_COMMENT_MARKER } = await import(
+      "../src/action/gate.js"
+    );
+    const httpMod = await import("node:http");
+    const comments: Array<{ id: number; body: string }> = [];
+    const mockGh = httpMod.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        if (req.method === "GET" && req.url?.includes("/issues/7/comments")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(comments));
+          return;
+        }
+        if (req.method === "POST" && req.url?.includes("/issues/7/comments")) {
+          const parsed = JSON.parse(body) as { body: string };
+          comments.push({ id: 901, body: parsed.body });
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: 901 }));
+          return;
+        }
+        if (req.method === "PATCH" && req.url?.endsWith("/issues/comments/901")) {
+          const parsed = JSON.parse(body) as { body: string };
+          comments[0].body = parsed.body;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ id: 901 }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    await new Promise<void>((r) => mockGh.listen(0, "127.0.0.1", r));
+    try {
+      const ghPort = (mockGh.address() as { port: number }).port;
+      const baseApi = `http://127.0.0.1:${ghPort}`;
+      const first = await postOrUpdatePrComment(
+        "tok",
+        "RitualDev-Lab/ctxguard",
+        "7",
+        "First run",
+        baseApi,
+      );
+      assert.equal(first.action, "created");
+      assert.equal(comments.length, 1);
+      assert.equal(comments[0].body.includes(PR_COMMENT_MARKER), true);
+
+      const second = await postOrUpdatePrComment(
+        "tok",
+        "RitualDev-Lab/ctxguard",
+        "7",
+        "Second run",
+        baseApi,
+      );
+      assert.equal(second.action, "updated");
+      assert.equal(comments.length, 1);
+      assert.equal(comments[0].body.includes("Second run"), true);
+
+      const ann = formatGitHubAnnotations([
+        { kind: "oversized_blob", target: "assets/big.bin", detail: "600KB > 512KB" },
+      ]);
+      assert.equal(ann[0], "::error file=assets/big.bin::[ctxguard:oversized_blob] 600KB > 512KB");
+
+      await assert.rejects(() => evaluateCiGate({ changedOnly: true, baseRef: "--exec=id" }));
+
+      // Verify changedOnly scans only files changed against baseRef in a real git repo
+      const { execFileSync } = await import("node:child_process");
+      const diffDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-diff-gate-"));
+      try {
+        execFileSync("git", ["init"], { cwd: diffDir, stdio: "ignore" });
+        execFileSync("git", ["config", "user.email", "test@ctxguard.local"], { cwd: diffDir });
+        execFileSync("git", ["config", "user.name", "CtxGuard Test"], { cwd: diffDir });
+        fs.writeFileSync(path.join(diffDir, "legacy.bin"), Buffer.alloc(600 * 1024, 66));
+        execFileSync("git", ["add", "legacy.bin"], { cwd: diffDir });
+        execFileSync("git", ["commit", "-m", "init"], { cwd: diffDir, stdio: "ignore" });
+        fs.writeFileSync(path.join(diffDir, "clean.ts"), "export const ok = 1;\n", "utf-8");
+        execFileSync("git", ["add", "clean.ts"], { cwd: diffDir });
+        execFileSync("git", ["commit", "-m", "clean change"], { cwd: diffDir, stdio: "ignore" });
+        const diffGateRes = await evaluateCiGate({
+          workspaceDir: diffDir,
+          changedOnly: true,
+          baseRef: "HEAD~1",
+          maxBlobKb: 512,
+          failOnViolation: true,
+        });
+        assert.equal(diffGateRes.passed, true);
+        assert.equal(diffGateRes.violations.length, 0);
+      } finally {
+        fs.rmSync(diffDir, { recursive: true, force: true });
+      }
+    } finally {
+      await new Promise<void>((r) => mockGh.close(() => r()));
+    }
   });
 
   it("auto-discovers, wires, and verifies all 8 AI coding clients idempotently via ctxguard init", () => {

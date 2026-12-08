@@ -1,0 +1,15 @@
+title = "ctxguard Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic redactor test fixtures (AWS docs example key and sequential hex test tokens)"
+regexTarget = "match"
+regexes = [
+  '''AKIAIOSFODNN7EXAMPLE''',
+  '''ghp_1234567890abcdef1234567890abcdef(?:1234)?''',
+  '''ghp_9876543210abcdef9876543210abcdef9876''',
+  '''eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c''',
+  '''Xk9pL2mQ7vR4tW8zB1nC6yD3''',
+]

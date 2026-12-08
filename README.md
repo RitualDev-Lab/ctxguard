@@ -1,9 +1,10 @@
 # ctxguard ⚡
 
-> **Enterprise Context Optimization, Security & Prompt-Cache Gateway (`v0.1.0`)**  
+> **Enterprise Context Optimization, Security & Prompt-Cache Gateway (`v0.1.2`)**  
 > Slash prompt `Cache read` token explosions by 70%+ with **Multi-Language Tree-sitter AST Skeletons**, **Log Deduplication & Noise Stripping**, **Pre-Ingestion Secret Redaction**, **TOML Sandbox Policies**, **HMAC-SHA256 Audit Logging**, and **Deterministic KV Prompt-Cache Prefix Alignment**.
 
 [![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions)
+[![GitHub Marketplace](https://img.shields.io/badge/GitHub_Marketplace-ctxguard-2563eb?style=flat-square&logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)
 [![Release](https://img.shields.io/github/v/release/RitualDev-Lab/ctxguard?style=flat-square&color=38bdf8)](https://github.com/RitualDev-Lab/ctxguard/releases)
 [![npm](https://img.shields.io/npm/v/@ritualdev-lab/ctxguard?style=flat-square&color=cb3837&logo=npm)](https://www.npmjs.com/package/@ritualdev-lab/ctxguard)
 [![PyPI](https://img.shields.io/pypi/v/ritualdev-ctxguard?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/ritualdev-ctxguard/)
@@ -68,7 +69,17 @@ cd deploy && docker compose up -d
 # Or deploy to Kubernetes via Helm chart:
 helm install ctxguard ./deploy/helm/ctxguard
 ```
-Use **`RitualDev-Lab/ctxguard@v0.1.0`** ([action.yml](action.yml)) in GitHub Actions workflows to compact noisy CI logs and gate PRs introducing oversized blobs or `ctxguard.toml` policy violations.
+Use **[`RitualDev-Lab/ctxguard@v0.1.2`](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)** ([action.yml](action.yml)) in GitHub Actions workflows to compact failing CI logs into a single sticky PR comment, annotate policy/blob violations inline, and gate PRs:
+
+```yaml
+- uses: RitualDev-Lab/ctxguard@v0.1.2
+  if: always()
+  with:
+    log-path: "test-output.log"
+    changed-only: "true"
+    comment-pr: "true"
+    max-blob-kb: "512"
+```
 
 ### 4. Zero-Config Multi-IDE Fleet Onboarding (`ctxguard init`)
 ```bash

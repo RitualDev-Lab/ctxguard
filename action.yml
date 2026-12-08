@@ -23,6 +23,18 @@ inputs:
     description: "Fail the workflow step when oversized blobs or policy violations are detected"
     required: false
     default: "true"
+  changed-only:
+    description: "Scan only files changed against base-ref instead of the entire workspace"
+    required: false
+    default: "false"
+  base-ref:
+    description: "Base git ref for changed-only diff mode (defaults to origin/<base_ref> or HEAD~1)"
+    required: false
+    default: ""
+  annotate:
+    description: "Emit GitHub Actions inline ::error annotations for violations"
+    required: false
+    default: "true"
   comment-pr:
     description: "Post compacted CI report as a PR comment when running on pull_request"
     required: false
@@ -55,7 +67,7 @@ runs:
       run: |
         if [ ! -f "${{ github.action_path }}/dist/action/gate.js" ]; then
           cd "${{ github.action_path }}"
-          npm ci --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build
         fi
 
@@ -67,6 +79,9 @@ runs:
         INPUT_MAX-BLOB-KB: ${{ inputs.max-blob-kb }}
         INPUT_MAX-LOG-TOKENS: ${{ inputs.max-log-tokens }}
         INPUT_FAIL-ON-VIOLATION: ${{ inputs.fail-on-violation }}
+        INPUT_CHANGED-ONLY: ${{ inputs.changed-only }}
+        INPUT_BASE-REF: ${{ inputs.base-ref }}
+        INPUT_ANNOTATE: ${{ inputs.annotate }}
         INPUT_COMMENT-PR: ${{ inputs.comment-pr }}
         INPUT_PR-NUMBER: ${{ inputs.pr-number }}
         INPUT_GITHUB-TOKEN: ${{ inputs.github-token }}
