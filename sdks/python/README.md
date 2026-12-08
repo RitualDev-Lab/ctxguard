@@ -5,7 +5,7 @@ Official Python SDK for **[ctxguard](https://github.com/RitualDev-Lab/ctxguard)*
 ## Installation
 
 ```bash
-pip install ctxguard
+pip install ritualdev-ctxguard
 ```
 
 ## Quick Start

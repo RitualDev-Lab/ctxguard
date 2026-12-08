@@ -414,6 +414,8 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
     .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 16px; margin-top: 20px; }
+    .sponsor-panel { margin-top: 24px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+    .sponsor-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; width: 100%; }
     a { color: var(--accent); text-decoration: none; }
   </style>
 </head>
@@ -423,7 +425,11 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
       <h1>ctxguard Context Optimization &amp; Live SSE Waterfall</h1>
       <div class="sub">Backend: <code>${engine.activeBackend}</code> &bull; Live stream: <a href="/events">/events</a> &bull; <a href="/api/stats">/api/stats</a> &bull; <a href="/metrics">/metrics</a></div>
     </div>
-    <div>${auditBadge} <span id="sse-state" class="badge ok">SSE Live</span></div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+      <iframe src="https://github.com/sponsors/RitualDev-Lab/button" title="Sponsor RitualDev-Lab" height="32" width="114" style="border: 0; border-radius: 6px;"></iframe>
+      ${auditBadge}
+      <span id="sse-state" class="badge ok">SSE Live</span>
+    </div>
   </header>
 
   <section class="grid">
@@ -457,6 +463,17 @@ export function renderDashboardHtml(engine: CtxGuardEngine): string {
       </table>
     </section>
   </div>
+
+  <section class="sponsor-panel">
+    <div class="sponsor-head">
+      <div>
+        <div class="label">Support RitualDev-Lab Open-Source R&amp;D</div>
+        <div class="sub">Zero paywalls &bull; <a href="https://checkout.dodopayments.com/buy/pdt_0NpjONGugY5QkrFDUaPva" target="_blank" rel="noopener noreferrer">Dodo Payments</a> &bull; <a href="https://ritualdev.in/donate" target="_blank" rel="noopener noreferrer">ritualdev.in/donate</a> &bull; <a href="https://github.com/sponsors/RitualDev-Lab" target="_blank" rel="noopener noreferrer">GitHub Sponsors</a></div>
+      </div>
+      <iframe src="https://github.com/sponsors/RitualDev-Lab/button" title="Sponsor RitualDev-Lab" height="32" width="114" style="border: 0; border-radius: 6px;"></iframe>
+    </div>
+    <iframe src="https://github.com/sponsors/RitualDev-Lab/card" title="Sponsor RitualDev-Lab" height="225" width="600" style="border: 0; max-width: 100%;"></iframe>
+  </section>
 
   <script>
     if (window.EventSource) {

@@ -4,7 +4,12 @@
 > Slash prompt `Cache read` token explosions by 70%+ with **Multi-Language Tree-sitter AST Skeletons**, **Log Deduplication & Noise Stripping**, **Pre-Ingestion Secret Redaction**, **TOML Sandbox Policies**, **HMAC-SHA256 Audit Logging**, and **Deterministic KV Prompt-Cache Prefix Alignment**.
 
 [![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions)
+[![Release](https://img.shields.io/github/v/release/RitualDev-Lab/ctxguard?style=flat-square&color=38bdf8)](https://github.com/RitualDev-Lab/ctxguard/releases)
+[![npm](https://img.shields.io/npm/v/@ritualdev-lab/ctxguard?style=flat-square&color=cb3837&logo=npm)](https://www.npmjs.com/package/@ritualdev-lab/ctxguard)
+[![PyPI](https://img.shields.io/pypi/v/ritualdev-ctxguard?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/ritualdev-ctxguard/)
+[![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fritualdev--lab%2Fctxguard-06b6d4?style=flat-square&logo=docker&logoColor=white)](https://github.com/orgs/RitualDev-Lab/packages?repo_name=ctxguard)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-RitualDev--Lab-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/RitualDev-Lab)
 
 ---
 
@@ -23,7 +28,7 @@ In multi-turn coding loops (Claude Code, Cursor, Windsurf, Antigravity), dumping
 | **Native Core (`crates/ctxguard-core`)** | **Rust** | `tree-sitter` AST skeletons (TS, TSX, JS, Python, Rust, Go), `tiktoken-rs` hard token caps, ANSI/test-noise stripping + log dedup, JSON structural folding, SHA-256 session diff cache, secret redaction, TOML sandbox policy, HMAC-SHA256 audit chain. |
 | **LLM Reverse Proxy (`go-proxy/`, `src/proxy/`)** | **Go + TypeScript** | Anthropic `/v1/messages` & OpenAI `/v1/chat/completions` proxy with deterministic tool sorting, `cache_control: { type: "ephemeral" }` breakpoint injection, oversized `tool_result` folding, `/metrics` (Prometheus), `/api/stats` (multi-user OTel), OTLP export, and `/dashboard` web UI. |
 | **CLI, MCP Server & Hooks (`src/`)** | **TypeScript** | `wrap`, `read`, `compact`, `mcp`, `proxy`, `dashboard`, `skill`, `audit verify`, `policy check`, `init --policy`, `stats`, Claude Code `settings.json` hooks. |
-| **Ecosystem (`vscode-extension/`, `sdks/python/`)** | **VS Code + Python** | Live status bar + Webview telemetry panel in VS Code (`vscode-ctxguard`), repo-stack `SKILL.md` generator, zero-dependency Python SDK (`pip install ctxguard`), and multi-arch binary release workflows. |
+| **Ecosystem (`vscode-extension/`, `sdks/python/`)** | **VS Code + Python** | Live status bar + Webview telemetry panel in VS Code (`vscode-ctxguard`), repo-stack `SKILL.md` generator, zero-dependency Python SDK (`pip install ritualdev-ctxguard`), and multi-arch binary release workflows. |
 
 ---
 
@@ -81,7 +86,8 @@ npx @ritualdev-lab/ctxguard policy optimize
 
 ### 4b. Multi-Registry Installation & Distribution
 - **npm**: `npx @ritualdev-lab/ctxguard` (plus native platform packages `@ritualdev-lab/ctxguard-{linux-x64,win32-x64,darwin-arm64}`)
-- **PyPI**: `pip install ctxguard`
+- **PyPI**: `pip install ritualdev-ctxguard` (`from ctxguard import ...`)
+- **Container / GitHub Packages**: `docker pull ghcr.io/ritualdev-lab/ctxguard:latest`
 - **Homebrew**: `brew install ritualdev-lab/tap/ctxguard`
 - **VS Code Marketplace / Open VSX**: `vscode-ctxguard`
 - **Official MCP Registry**: `io.github.RitualDev-Lab/ctxguard` ([server.json](server.json))
@@ -152,6 +158,28 @@ cd sdks/python && python -m unittest discover -s tests -v
 # VS Code Extension
 cd vscode-extension && npm install && npm run build
 ```
+
+---
+
+## 💖 Sponsor & Support Open-Source Development
+
+`ctxguard` is 100% open-source and MIT licensed. Your sponsorship directly funds cross-platform Rust/Go/TypeScript CI runners, benchmark infrastructure, and local-first AI security tooling.
+
+<div align="center">
+
+[![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-RitualDev--Lab-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/RitualDev-Lab)
+[![Sponsor on Dodo Payments](https://img.shields.io/badge/Sponsor_via_Dodo-Payments-8b5cf6?style=for-the-badge&logo=shield&logoColor=white)](https://checkout.dodopayments.com/buy/pdt_0NpjONGugY5QkrFDUaPva)
+[![Interactive Donation Portal](https://img.shields.io/badge/Donation_Portal-Cards%20%7C%20UPI%20%7C%20Apple%20Pay-ff5964?style=for-the-badge&logo=heart&logoColor=white)](https://ritualdev.in/donate)
+
+<br/>
+
+[**❤️ GitHub Sponsors**](https://github.com/sponsors/RitualDev-Lab) &nbsp;•&nbsp; [**⚡ Dodo Payments Checkout**](https://checkout.dodopayments.com/buy/pdt_0NpjONGugY5QkrFDUaPva) &nbsp;•&nbsp; [**🎁 Interactive Donation Portal (USD & INR UPI)**](https://ritualdev.in/donate)
+
+<sub>🔒 *Instant digital sponsorship with global payment methods (GitHub Sponsors, Cards, UPI, Apple Pay) and zero paywalls.*</sub>
+
+</div>
+
+---
 
 ## License
 
