@@ -5,13 +5,26 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { type AuditEntry, type AuditVerifyResult, HmacAuditLedger } from "../security/audit.js";
+import {
+  type CowSandboxOptions,
+  type CowSandboxResult,
+  runCowSandboxedCommand,
+} from "../sandbox/cow-runner.js";
+import {
+  type AuditEntry,
+  type AuditSource,
+  type AuditVerifyResult,
+  HmacAuditLedger,
+} from "../security/audit.js";
 import { SessionCircuitBreaker } from "../security/circuit-breaker.js";
 import {
   type CtxGuardPolicy,
   type PolicyDecision,
+  type UnifiedSecurityFabricContract,
+  buildUnifiedFabricContract,
   evaluateCommandPolicy,
   evaluatePathPolicy,
+  evaluateSqlPolicy,
   loadWorkspacePolicy,
 } from "../security/policy.js";
 import { SessionSecretVault } from "../security/vault.js";
@@ -204,7 +217,7 @@ export class CtxGuardEngine {
     this.metrics = new SavingsMetricsStore(workspaceDir);
     this.audit = new HmacAuditLedger(workspaceDir);
     this.circuit = new SessionCircuitBreaker(workspaceDir);
-    this.vault = new SessionSecretVault();
+    this.vault = new SessionSecretVault(workspaceDir);
     this.policy = loadWorkspacePolicy(workspaceDir);
   }
 
@@ -225,7 +238,25 @@ export class CtxGuardEngine {
     return evaluateCommandPolicy(command, this.policy);
   }
 
-  async checkPolicyViaRust(kind: "path" | "command", target: string): Promise<PolicyDecision> {
+  checkSqlPolicy(sql: string): PolicyDecision {
+    return evaluateSqlPolicy(sql, this.policy);
+  }
+
+  getUnifiedFabricContract(): UnifiedSecurityFabricContract {
+    return buildUnifiedFabricContract(this.workspaceDir, this.policy);
+  }
+
+  async runInCowSandbox(
+    command: string,
+    options: CowSandboxOptions = {},
+  ): Promise<CowSandboxResult> {
+    return runCowSandboxedCommand(this.workspaceDir, command, this, options);
+  }
+
+  async checkPolicyViaRust(
+    kind: "path" | "command" | "sql",
+    target: string,
+  ): Promise<PolicyDecision> {
     if (this.worker) {
       try {
         return await this.worker.call<PolicyDecision>({
@@ -238,7 +269,9 @@ export class CtxGuardEngine {
         // Fallback to TypeScript evaluator cleanly.
       }
     }
-    return kind === "command" ? this.checkCommandPolicy(target) : this.checkPathPolicy(target);
+    if (kind === "command") return this.checkCommandPolicy(target);
+    if (kind === "sql") return this.checkSqlPolicy(target);
+    return this.checkPathPolicy(target);
   }
 
   async verifyAuditViaRust(entries: AuditEntry[], secret?: string): Promise<AuditVerifyResult> {
@@ -259,6 +292,8 @@ export class CtxGuardEngine {
   recordAudit(input: {
     actor?: string;
     session_id?: string;
+    source?: AuditSource;
+    trace_id?: string;
     action: string;
     target: string;
     decision: "allow" | "deny";
@@ -269,6 +304,8 @@ export class CtxGuardEngine {
     this.audit.append({
       actor: input.actor,
       session_id: input.session_id,
+      source: input.source,
+      trace_id: input.trace_id,
       action: input.action,
       target: input.target,
       decision: input.decision,

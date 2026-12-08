@@ -203,9 +203,48 @@ export function createCtxGuardMcpServer(
         .positive()
         .optional()
         .describe("Command timeout in milliseconds (default: 30000)"),
+      cow: z
+        .boolean()
+        .optional()
+        .describe("Run inside isolated Copy-on-Write sandbox overlay before mutating workspace"),
+      apply_on_success: z
+        .boolean()
+        .optional()
+        .describe("Apply CoW sandbox file edits back to workspace only if exit_code === 0"),
+      allow_network: z
+        .boolean()
+        .optional()
+        .describe("Allow outbound network access inside CoW sandbox (default: policy false)"),
     },
-    async ({ command, session_id, max_tokens, timeout_ms }) => {
+    async ({
+      command,
+      session_id,
+      max_tokens,
+      timeout_ms,
+      cow,
+      apply_on_success,
+      allow_network,
+    }) => {
       const sid = session_id ?? "mcp";
+      if (cow) {
+        const res = await engine.runInCowSandbox(command, {
+          sessionId: sid,
+          maxTokens: max_tokens,
+          timeoutMs: timeout_ms,
+          applyOnSuccess: apply_on_success,
+          allowNetwork: allow_network,
+        });
+        const patchNote = res.patchset ? `\n\n[CoW patchset]\n${res.patchset}` : "";
+        return {
+          content: [
+            {
+              type: "text",
+              text: `exit_code=${res.exit_code} (CoW sandbox_id=${res.sandbox_id}, network_isolated=${res.network_isolated}, patch_applied=${res.patch_applied})\n${res.compacted_output}${patchNote}`,
+            },
+          ],
+          isError: !res.passed,
+        };
+      }
       const policyDecision = engine.checkCommandPolicy(command);
       if (!policyDecision.allowed) {
         engine.recordAudit({
@@ -607,6 +646,33 @@ export function createCtxGuardMcpServer(
       }
       const res = checkpoints.rollback(checkpoint_id);
       return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    },
+  );
+
+  server.tool(
+    "ctx_sandbox_exec",
+    "Execute risky shell/test commands inside an ephemeral Copy-on-Write filesystem & network sandbox before mutating the developer tree; returns distilled pass/fail + compact patchset.",
+    {
+      command: z.string().describe("Shell command to run inside CoW overlay"),
+      session_id: z.string().optional().describe("Session identifier"),
+      allow_network: z.boolean().optional().describe("Permit outbound network (default false)"),
+      apply_on_success: z
+        .boolean()
+        .optional()
+        .describe("Copy CoW edits back to workspace when exit_code === 0"),
+      max_tokens: z.number().int().positive().optional().describe("Max compacted output tokens"),
+    },
+    async ({ command, session_id, allow_network, apply_on_success, max_tokens }) => {
+      const res = await engine.runInCowSandbox(command, {
+        sessionId: session_id ?? "mcp",
+        allowNetwork: allow_network,
+        applyOnSuccess: apply_on_success,
+        maxTokens: max_tokens,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        isError: !res.passed,
+      };
     },
   );
 

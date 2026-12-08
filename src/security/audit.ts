@@ -2,11 +2,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+export type AuditSource = "ctxguard" | "agentshield" | "dbshield" | string;
+
 export interface AuditEntry {
   seq: number;
   timestamp: string;
   actor: string;
   session_id: string;
+  source?: AuditSource;
+  trace_id?: string;
   action: string;
   target: string;
   decision: "allow" | "deny";
@@ -28,7 +32,7 @@ const GENESIS_HASH = "0".repeat(64);
 const DEFAULT_AUDIT_KEY = "ctxguard-local-dev-hmac-key";
 
 function computeHmac(secret: string, fields: Omit<AuditEntry, "entry_hmac">): string {
-  const canonical = [
+  const parts: Array<string | number> = [
     fields.seq,
     fields.timestamp,
     fields.actor,
@@ -40,8 +44,11 @@ function computeHmac(secret: string, fields: Omit<AuditEntry, "entry_hmac">): st
     fields.raw_tokens,
     fields.kept_tokens,
     fields.prev_hash,
-  ].join("|");
-  return crypto.createHmac("sha256", secret).update(canonical).digest("hex");
+  ];
+  if (fields.source !== undefined) {
+    parts.push(fields.source);
+  }
+  return crypto.createHmac("sha256", secret).update(parts.join("|")).digest("hex");
 }
 
 /**
@@ -68,6 +75,8 @@ export class HmacAuditLedger {
   append(input: {
     actor?: string;
     session_id?: string;
+    source?: AuditSource;
+    trace_id?: string;
     action: string;
     target: string;
     decision: "allow" | "deny";
@@ -86,6 +95,8 @@ export class HmacAuditLedger {
       timestamp: new Date().toISOString(),
       actor: input.actor ?? process.env.USER ?? process.env.USERNAME ?? "local-user",
       session_id: input.session_id ?? "default",
+      ...(input.source ? { source: input.source } : {}),
+      ...(input.trace_id ? { trace_id: input.trace_id } : {}),
       action: input.action,
       target: input.target,
       decision: input.decision,
@@ -141,5 +152,18 @@ export class HmacAuditLedger {
       valid: true,
       total_entries: entries.length,
     };
+  }
+
+  summarizeBySource(): Record<string, { total: number; denied: number; redactions: number }> {
+    const out: Record<string, { total: number; denied: number; redactions: number }> = {};
+    for (const entry of this.readEntries()) {
+      const src = entry.source ?? "ctxguard";
+      const cur = out[src] ?? { total: 0, denied: 0, redactions: 0 };
+      cur.total += 1;
+      if (entry.decision === "deny") cur.denied += 1;
+      cur.redactions += entry.redactions_count;
+      out[src] = cur;
+    }
+    return out;
   }
 }

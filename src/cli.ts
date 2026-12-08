@@ -47,7 +47,8 @@ USAGE:
   ctxguard <command> [options]
 
 COMMANDS:
-  wrap [opts] -- <cmd...>   Run a shell command with ANSI/test-noise stripping, dedup & token cap
+  wrap [opts] -- <cmd...>   Run a shell command with noise stripping, dedup, token cap (or --cow sandbox)
+  sandbox [opts] -- <cmd>   Run risky command inside isolated CoW overlay before mutating workspace
   read <file> [opts]        Output AST skeleton, targeted line span, or SHA-256 session diff
   compact [opts]            Read stdin and emit noise-stripped, deduplicated, budgeted output
   mcp                       Start stdio MCP Context Proxy server (ctx_read_file, ctx_exec, ...)
@@ -66,9 +67,10 @@ COMMANDS:
   skill [opts]              Generate repo-tailored SKILL.md for coding agents
   audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
   audit ship <v> <url>      Stream audit records to SIEM (datadog | splunk | loki)
-  policy check <target>     Evaluate ctxguard.toml sandbox policy against path or command
+  policy check <target>     Evaluate ctxguard.toml policy against path, command, or SQL (--type sql)
   policy optimize [--apply] Tune compression rules from audit/metrics logs
   policy sync <src>         Verify and apply signed remote ctxguard.toml policy bundle
+  fabric status [--json]    Inspect unified ctxguard + AgentShield + DBShield policy/vault/audit contract
   init [opts]               Auto-discover, wire & verify all 8 AI coding clients + SKILL.md & policy
   stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
@@ -172,6 +174,25 @@ async function runWrapCommand(args: string[], engine: CtxGuardEngine): Promise<n
     return 1;
   }
 
+  if (flagSlice.includes("--cow")) {
+    const cowRes = await engine.runInCowSandbox(fullCmd, {
+      sessionId,
+      userId: getFlagValue(flagSlice, "--user"),
+      maxTokens,
+      allowNetwork: flagSlice.includes("--allow-network"),
+      applyOnSuccess: flagSlice.includes("--apply"),
+    });
+    if (cowRes.compacted_output) {
+      process.stdout.write(`${cowRes.compacted_output}\n`);
+    }
+    if (showStats || cowRes.patchset) {
+      process.stderr.write(
+        `[ctxguard CoW sandbox=${cowRes.sandbox_id}] passed=${cowRes.passed} changed=${cowRes.changed_files.length} added=${cowRes.added_files.length} applied=${cowRes.patch_applied}\n`,
+      );
+    }
+    return cowRes.exit_code;
+  }
+
   const localCmd = engine.vault.rehydrateForExec(fullCmd, sessionId).text;
   const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
     const child = spawn(localCmd, {
@@ -251,6 +272,24 @@ async function main(): Promise<void> {
         engine.close();
         process.exit(code);
         return;
+      }
+      case "sandbox": {
+        const sepIdx = args.indexOf("--");
+        const flagSlice = sepIdx >= 0 ? args.slice(1, sepIdx) : args.slice(1);
+        const cmdArgs = sepIdx >= 0 ? args.slice(sepIdx + 1) : [];
+        if (cmdArgs.length === 0) {
+          console.error("Usage: ctxguard sandbox [--apply] [--allow-network] -- <command...>");
+          process.exit(1);
+        }
+        const res = await engine.runInCowSandbox(cmdArgs.join(" "), {
+          sessionId: getFlagValue(flagSlice, "--session") ?? "cli-sandbox",
+          maxTokens: getNumFlag(flagSlice, "--max-tokens"),
+          allowNetwork: flagSlice.includes("--allow-network"),
+          applyOnSuccess: flagSlice.includes("--apply"),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        if (!res.passed) process.exit(res.exit_code || 1);
+        break;
       }
       case "read": {
         const filePath = args[1];
@@ -631,7 +670,9 @@ async function main(): Promise<void> {
         const decision =
           checkType === "command"
             ? engine.checkCommandPolicy(target)
-            : engine.checkPathPolicy(target);
+            : checkType === "sql"
+              ? engine.checkSqlPolicy(target)
+              : engine.checkPathPolicy(target);
         if (args.includes("--json")) {
           console.log(JSON.stringify(decision, null, 2));
         } else {
@@ -642,6 +683,13 @@ async function main(): Promise<void> {
           );
         }
         if (!decision.allowed) process.exit(1);
+        break;
+      }
+      case "fabric": {
+        const contract = engine.getUnifiedFabricContract();
+        const auditBySource = engine.audit.summarizeBySource();
+        const out = { contract, audit_by_source: auditBySource };
+        console.log(JSON.stringify(out, null, 2));
         break;
       }
       case "init": {

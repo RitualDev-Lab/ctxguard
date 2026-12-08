@@ -36,7 +36,11 @@ import {
   signPolicyBundle,
   verifyPolicyBundle,
 } from "../src/security/policy-bundle.js";
-import { parsePolicyToml } from "../src/security/policy.js";
+import {
+  buildUnifiedFabricContract,
+  evaluateSqlPolicy,
+  parsePolicyToml,
+} from "../src/security/policy.js";
 import { optimizePolicyFromLogs } from "../src/security/tuner.js";
 import { SessionSecretVault } from "../src/security/vault.js";
 import { generateSkillMarkdown } from "../src/skill/generator.js";
@@ -1297,6 +1301,139 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     } finally {
       localEngine.close();
       fs.rmSync(cDir, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates mutating commands in CoW speculative sandboxes and returns distilled output + patchset", async () => {
+    const sDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-cow-"));
+    const localEngine = new CtxGuardEngine(sDir);
+    try {
+      fs.writeFileSync(path.join(sDir, ".env"), "DB_PASS=super-secret-value\n", "utf-8");
+      fs.writeFileSync(path.join(sDir, "app.txt"), "v1\n", "utf-8");
+
+      // Failing or preview run inside CoW overlay must NOT mutate workspace files and strips .env
+      const preview = await localEngine.runInCowSandbox(
+        "node -e \"const fs=require('node:fs'); if (fs.existsSync('.env')) process.exit(2); fs.writeFileSync('app.txt','v2\\n'); fs.writeFileSync('new.txt','ok\\n'); console.log('mutated-in-cow');\"",
+        { sessionId: "cow-s1", allowNetwork: false },
+      );
+      assert.equal(preview.passed, true);
+      assert.equal(preview.network_isolated, true);
+      assert.equal(preview.patch_applied, false);
+      assert.equal(preview.changed_files.includes("app.txt"), true);
+      assert.equal(preview.added_files.includes("new.txt"), true);
+      assert.equal(preview.patchset.includes("--- a/app.txt"), true);
+      // Original workspace remains untouched
+      assert.equal(fs.readFileSync(path.join(sDir, "app.txt"), "utf-8"), "v1\n");
+      assert.equal(fs.existsSync(path.join(sDir, "new.txt")), false);
+
+      // Network command blocked under default allow_network=false CoW boundary
+      const netDeny = await localEngine.runInCowSandbox("curl https://example.com/script.sh", {
+        sessionId: "cow-s1",
+      });
+      assert.equal(netDeny.passed, false);
+      assert.equal(Boolean(netDeny.blocked_reason), true);
+
+      // Apply on success commits verified sandbox diff to workspace cleanly
+      const applied = await localEngine.runInCowSandbox(
+        "node -e \"require('node:fs').writeFileSync('app.txt','v3\\n')\"",
+        { sessionId: "cow-s1", applyOnSuccess: true },
+      );
+      assert.equal(applied.passed, true);
+      assert.equal(applied.patch_applied, true);
+      assert.equal(fs.readFileSync(path.join(sDir, "app.txt"), "utf-8"), "v3\n");
+    } finally {
+      localEngine.close();
+      fs.rmSync(sDir, { recursive: true, force: true });
+    }
+  });
+
+  it("unifies TOML policy, AES-GCM cross-tool secret vault, DBShield PII masking, and shared HMAC audit ledger", () => {
+    const fDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-fabric-"));
+    try {
+      const toml = `
+[security]
+redact_secrets = true
+enforce_sandbox = true
+shared_vault_enabled = true
+
+[sandbox]
+cow_enabled = true
+sandbox_allow_network = false
+
+[dbshield]
+enforce_db_policy = true
+blocked_sql_patterns = ["DROP TABLE", "DELETE FROM * WHERE 1=1"]
+pii_mask_columns = ["ssn", "api_key"]
+max_result_rows = 250
+`;
+      fs.writeFileSync(path.join(fDir, "ctxguard.toml"), toml, "utf-8");
+      const policy = parsePolicyToml(toml);
+      assert.equal(policy.max_result_rows, 250);
+      assert.equal(evaluateSqlPolicy("DROP TABLE users", policy).allowed, false);
+      assert.equal(evaluateSqlPolicy("SELECT id FROM users WHERE id = 7", policy).allowed, true);
+
+      // AES-GCM persisted vault shares tokens cleanly across independent instances (ctxguard <-> DBShield <-> AgentShield)
+      const vaultWriter = new SessionSecretVault(fDir, "fabric-test-secret");
+      const masked = vaultWriter.maskDbRows(
+        [{ id: 1, ssn: "123-45-6789", api_key: "sk-live-secret-999" }],
+        policy.pii_mask_columns,
+        "shared-sess",
+      );
+      assert.equal(masked.masked_fields, 2);
+      const tokenSsn = String(masked.rows[0].ssn);
+      assert.equal(tokenSsn.startsWith("<<CTX_SECRET_"), true);
+
+      const vaultReader = new SessionSecretVault(fDir, "fabric-test-secret");
+      const hydrated = vaultReader.rehydrateForExec(`echo ${tokenSsn}`, "shared-sess");
+      assert.equal(hydrated.rehydrated_count, 1);
+      assert.equal(hydrated.text, "echo 123-45-6789");
+
+      // Multi-source HMAC ledger keeps strict chain verification across ctxguard, agentshield, and dbshield
+      const ledger = new HmacAuditLedger(fDir, "fabric-test-secret");
+      ledger.append({
+        source: "ctxguard",
+        session_id: "shared-sess",
+        action: "mcp:read_file",
+        target: "src/app.ts",
+        decision: "allow",
+        redactions_count: 0,
+        raw_tokens: 400,
+        kept_tokens: 90,
+      });
+      ledger.append({
+        source: "agentshield",
+        session_id: "shared-sess",
+        action: "sandbox:cow_exec",
+        target: "npm test",
+        decision: "allow",
+        redactions_count: 1,
+        raw_tokens: 800,
+        kept_tokens: 120,
+      });
+      ledger.append({
+        source: "dbshield",
+        session_id: "shared-sess",
+        action: "sql:query",
+        target: "DROP TABLE users",
+        decision: "deny",
+        redactions_count: 2,
+        raw_tokens: 50,
+        kept_tokens: 50,
+      });
+
+      const verify = ledger.verify();
+      assert.equal(verify.valid, true);
+      assert.equal(verify.total_entries, 3);
+      const sources = ledger.summarizeBySource();
+      assert.equal(sources.ctxguard.total, 1);
+      assert.equal(sources.agentshield.total, 1);
+      assert.equal(sources.dbshield.denied, 1);
+
+      const contract = buildUnifiedFabricContract(fDir, policy);
+      assert.equal(contract.engines.agentshield.cow_enabled, true);
+      assert.equal(contract.engines.dbshield.max_result_rows, 250);
+    } finally {
+      fs.rmSync(fDir, { recursive: true, force: true });
     }
   });
 });

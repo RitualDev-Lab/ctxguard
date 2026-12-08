@@ -1,6 +1,7 @@
 use ctxguard_core::audit::{verify_chain, AuditEntry};
 use ctxguard_core::policy::{
-    evaluate_command_policy, evaluate_path_policy, load_policy_toml, CtxGuardPolicy,
+    evaluate_command_policy, evaluate_path_policy, evaluate_sql_policy, load_policy_toml,
+    CtxGuardPolicy,
 };
 use ctxguard_core::ContextEngine;
 use serde::{Deserialize, Serialize};
@@ -211,10 +212,10 @@ fn main() {
                         .map(|s| load_policy_toml(&s))
                         .unwrap_or_else(CtxGuardPolicy::default)
                 };
-                let decision = if kind == "command" {
-                    evaluate_command_policy(&target, &policy)
-                } else {
-                    evaluate_path_policy(Path::new(ws_root), &target, &policy)
+                let decision = match kind.as_str() {
+                    "command" => evaluate_command_policy(&target, &policy),
+                    "sql" => evaluate_sql_policy(&target, &policy),
+                    _ => evaluate_path_policy(Path::new(ws_root), &target, &policy),
                 };
                 let resp = RpcResponse {
                     id,
