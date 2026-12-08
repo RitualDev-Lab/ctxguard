@@ -1,0 +1,52 @@
+name: Publish to GitHub Packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish-gpr:
+    name: Publish @ritualdev-lab/ctxguard to GitHub Packages
+    runs-on: ubuntu-latest
+    if: github.repository == 'RitualDev-Lab/ctxguard'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: "https://npm.pkg.github.com"
+          scope: "@ritualdev-lab"
+          cache: "npm"
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Lint, Build, and Test
+        run: |
+          npm run lint
+          npm run build
+          npm test
+
+      - name: Pack Release Tarball
+        run: |
+          mkdir -p release-artifacts
+          npm pack --pack-destination release-artifacts
+
+      - name: Publish to GitHub Packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PKG=$(node -p "require('./package.json').name")
+          VER=$(node -p "require('./package.json').version")
+          if npm view "${PKG}@${VER}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "${PKG}@${VER} already published on GitHub Packages; skipping."
+          else
+            npm publish ./release-artifacts/*.tgz --registry=https://npm.pkg.github.com --provenance=false
+          fi

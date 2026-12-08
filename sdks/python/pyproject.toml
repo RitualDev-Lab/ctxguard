@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ctxguard"
+name = "ritualdev-ctxguard"
 version = "0.1.0"
 description = "Enterprise Context Optimization & Prompt-Cache Alignment Gateway SDK for Python agents"
 readme = "README.md"
