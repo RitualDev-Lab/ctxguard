@@ -77,6 +77,13 @@ jobs:
         with:
           path: packages-artifacts
 
+      - name: Install, Lint, Build, and Test
+        run: |
+          npm ci
+          npm run lint
+          npm run build
+          npm test
+
       - name: Restore Staged Native Binaries & Inject optionalDependencies
         shell: bash
         run: |
@@ -87,13 +94,6 @@ jobs:
             fi
           done
           node scripts/build-platform-packages.mjs target/release --inject-optional-deps
-
-      - name: Install, Lint, Build, and Test
-        run: |
-          npm ci
-          npm run lint
-          npm run build
-          npm test
 
       - name: Check npm Auth & Existing Version
         id: check
