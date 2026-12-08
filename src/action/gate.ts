@@ -254,7 +254,10 @@ export async function postOrUpdatePrComment(
   bodyMarkdown: string,
   apiBaseUrl = "https://api.github.com",
 ): Promise<{ action: "created" | "updated"; commentId?: number }> {
-  const base = apiBaseUrl.replace(/\/+$/, "");
+  let base = apiBaseUrl;
+  while (base.endsWith("/")) {
+    base = base.slice(0, -1);
+  }
   const headers = {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
