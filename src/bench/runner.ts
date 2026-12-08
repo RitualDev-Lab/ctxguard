@@ -38,6 +38,16 @@ export interface BenchmarkReport {
   turns: BenchTurnMetrics[];
 }
 
+export interface GoldenTrajectoryPlaybook {
+  title: string;
+  source_turns: number;
+  token_reduction_pct: number;
+  signal_parity_pct: number;
+  recommended_sequence: string[];
+  few_shot_rules: string[];
+  markdown: string;
+}
+
 const ANSI_ESC = "\u001b";
 const ANSI_REGEX = new RegExp(`${ANSI_ESC}\\[[0-9;?]*[ -/]*[@-~]`, "g");
 
@@ -289,4 +299,72 @@ export function formatBenchmarkReport(report: BenchmarkReport): string {
     `  Error Signal Parity:        ${report.signal_parity_pct}%`,
   ];
   return lines.join("\n");
+}
+
+/**
+ * Distill high-parity, high-savings `ctxguard bench` replays into concise workflow playbooks
+ * and few-shot rules suitable for committing into `SKILL.md`.
+ */
+export function distillGoldenTrajectory(
+  report: BenchmarkReport,
+  turnsInput: BenchTurnInput[],
+  title = "Verified Low-Token Debugging Playbook",
+): GoldenTrajectoryPlaybook {
+  const effectiveSteps: string[] = [];
+  const rules = new Set<string>();
+
+  for (let i = 0; i < report.turns.length; i += 1) {
+    const m = report.turns[i];
+    const src = turnsInput[i];
+    if (!m.signals_preserved || m.reduction_pct < 35) continue;
+
+    if (m.type === "read") {
+      const target = src?.path ?? "source file";
+      effectiveSteps.push(`ctx_read_file("${target}") [saved ${m.reduction_pct}%]`);
+      rules.add(
+        "Read Tree-sitter AST skeletons first and rely on SHA-256 unchanged stubs before fetching targeted line spans.",
+      );
+    } else if (m.type === "log") {
+      const cmd = src?.command ?? "test suite";
+      effectiveSteps.push(`ctx_exec("${cmd}") [saved ${m.reduction_pct}%]`);
+      rules.add(
+        `Wrap noisy '${cmd}' runs with ctx_exec / ctxguard wrap so stack traces stay 100% intact while passing chatter is stripped.`,
+      );
+    } else if (m.type === "json") {
+      effectiveSteps.push(`ctx_fold_json(payload) [saved ${m.reduction_pct}%]`);
+      rules.add(
+        "Fold large JSON/API dumps into typed schemas + sample rows rather than dumping full response arrays.",
+      );
+    } else if (m.type === "prompt") {
+      effectiveSteps.push(`ctxguard_proxy(prefix_align) [saved ${m.reduction_pct}%]`);
+      rules.add(
+        "Keep tool schemas sorted and static system prefixes pinned through ctxguard proxy.",
+      );
+    }
+  }
+
+  const dedupedSteps = Array.from(new Set(effectiveSteps)).slice(0, 6);
+  const fewShotRules = Array.from(rules);
+  const mdLines = [
+    `### Golden Trajectory: ${title}`,
+    "",
+    `- **Proven Savings**: **${report.token_reduction_pct}%** token reduction across ${report.session_turns} turns (${report.signal_parity_pct}% error signal parity, **$${report.estimated_usd_saved.toFixed(6)}** saved/session).`,
+    "",
+    "#### Recommended Tool Sequence",
+    ...dedupedSteps.map((s, idx) => `${idx + 1}. \`${s}\``),
+    "",
+    "#### Distilled Few-Shot Rules",
+    ...fewShotRules.map((r) => `- ${r}`),
+    "",
+  ];
+
+  return {
+    title,
+    source_turns: report.session_turns,
+    token_reduction_pct: report.token_reduction_pct,
+    signal_parity_pct: report.signal_parity_pct,
+    recommended_sequence: dedupedSteps,
+    few_shot_rules: fewShotRules,
+    markdown: mdLines.join("\n"),
+  };
 }

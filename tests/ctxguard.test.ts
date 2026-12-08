@@ -7,7 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { evaluateCiGate } from "../src/action/gate.js";
-import { buildSampleSessionTurns, runReplayBenchmark } from "../src/bench/runner.js";
+import {
+  buildSampleSessionTurns,
+  distillGoldenTrajectory,
+  runReplayBenchmark,
+} from "../src/bench/runner.js";
 import { CheckpointManager } from "../src/core/checkpoint.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
 import { runDoctor } from "../src/doctor/checks.js";
@@ -43,7 +47,8 @@ import {
 } from "../src/security/policy.js";
 import { optimizePolicyFromLogs } from "../src/security/tuner.js";
 import { SessionSecretVault } from "../src/security/vault.js";
-import { generateSkillMarkdown } from "../src/skill/generator.js";
+import { distillPlaybookIntoSkillFile, generateSkillMarkdown } from "../src/skill/generator.js";
+import { analyzeContextDebt } from "../src/telemetry/context-debt.js";
 import { buildOtlpMetricsPayload, formatPrometheusMetrics } from "../src/telemetry/otel.js";
 import { formatSiemPayload } from "../src/telemetry/siem.js";
 
@@ -1434,6 +1439,197 @@ max_result_rows = 250
       assert.equal(contract.engines.dbshield.max_result_rows, 250);
     } finally {
       fs.rmSync(fDir, { recursive: true, force: true });
+    }
+  });
+
+  it("mines audit/metrics telemetry for Context Debt hotspots and remediation advice", () => {
+    const dDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-debt-"));
+    try {
+      fs.mkdirSync(path.join(dDir, ".ctxguard"), { recursive: true });
+      fs.mkdirSync(path.join(dDir, "packages", "billing"), { recursive: true });
+      fs.writeFileSync(
+        path.join(dDir, "packages", "billing", "invoice.js"),
+        "export function calc() { return 1; }\n",
+        "utf-8",
+      );
+
+      const ledger = new HmacAuditLedger(dDir);
+      for (let i = 0; i < 4; i += 1) {
+        ledger.append({
+          source: "ctxguard",
+          session_id: "s-debt",
+          action: "mcp:exec",
+          target: "packages/billing/invoice.js",
+          decision: "deny",
+          redactions_count: 0,
+          raw_tokens: 4500,
+          kept_tokens: 900,
+        });
+      }
+
+      fs.writeFileSync(path.join(dDir, "packages", "nodocs.ts"), "export const x = 1;\n", "utf-8");
+      fs.writeFileSync(
+        path.join(dDir, ".ctxguard", "metrics.jsonl"),
+        [
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            user_id: "dev",
+            session_id: "s-debt",
+            command: "mcp:read:packages/nodocs.ts",
+            mode: "ast_skeleton",
+            backend: "ts-fallback",
+            raw_tokens: 3200,
+            kept_tokens: 400,
+            saved_tokens: 2800,
+            reduction_pct: 87.5,
+            cache_hit: false,
+            redactions_count: 0,
+            estimated_usd_saved: 0.0084,
+          }),
+          JSON.stringify({
+            timestamp: new Date().toISOString(),
+            user_id: "dev",
+            session_id: "s-debt",
+            command: "wrap:npm test -- --verbose",
+            mode: "log_compact",
+            backend: "ts-fallback",
+            raw_tokens: 6000,
+            kept_tokens: 600,
+            saved_tokens: 5400,
+            reduction_pct: 90.0,
+            cache_hit: false,
+            redactions_count: 0,
+            estimated_usd_saved: 0.0162,
+          }),
+        ].join("\n"),
+        "utf-8",
+      );
+
+      const report = analyzeContextDebt(dDir, { topN: 5 });
+      assert.equal(report.hotspots.length >= 2, true);
+      const top = report.hotspots[0];
+      assert.equal(top.target, "packages/billing/invoice.js");
+      assert.equal(top.category, "retry_loop_churn");
+      assert.equal(top.severity, "high");
+      assert.equal(report.total_estimated_usd_burn > 0, true);
+    } finally {
+      fs.rmSync(dDir, { recursive: true, force: true });
+    }
+  });
+
+  it("distills golden bench trajectories into idempotent SKILL.md playbooks", async () => {
+    const kDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-golden-skill-"));
+    try {
+      const turns = buildSampleSessionTurns();
+      const report = await runReplayBenchmark(turns);
+      const playbook = distillGoldenTrajectory(report, turns);
+      assert.equal(playbook.recommended_sequence.length > 0, true);
+      assert.equal(playbook.few_shot_rules.length > 0, true);
+
+      const skillPath = path.join(kDir, "SKILL.md");
+      fs.writeFileSync(skillPath, "# Custom Repo Header\n", "utf-8");
+
+      const first = distillPlaybookIntoSkillFile(kDir, playbook, skillPath);
+      assert.equal(first.content.includes("# Custom Repo Header"), true);
+      assert.equal(first.content.includes("ctxguard:golden-trajectory:start"), true);
+      assert.equal(first.content.includes("Verified Low-Token Debugging Playbook"), true);
+
+      const second = distillPlaybookIntoSkillFile(kDir, playbook, skillPath);
+      assert.equal(second.content.match(/ctxguard:golden-trajectory:start/g)?.length, 1);
+    } finally {
+      fs.rmSync(kDir, { recursive: true, force: true });
+    }
+  });
+
+  it("maintains canonical session continuity and fails over mid-session HTTP 429 to OpenAI/Ollama", async () => {
+    let primaryHits = 0;
+    let fallbackBodySeen: Record<string, unknown> | null = null;
+
+    const rateLimitedUpstream = http.createServer((_req, res) => {
+      primaryHits += 1;
+      res.writeHead(429, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "rate_limit_error" } }));
+    });
+    const fallbackOpenAi = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      fallbackBodySeen = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as Record<
+        string,
+        unknown
+      >;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-failover",
+          choices: [{ message: { role: "assistant", content: "Continued seamlessly on GPT-4o" } }],
+        }),
+      );
+    });
+
+    await new Promise<void>((r) => rateLimitedUpstream.listen(0, "127.0.0.1", () => r()));
+    await new Promise<void>((r) => fallbackOpenAi.listen(0, "127.0.0.1", () => r()));
+    const primPort = (rateLimitedUpstream.address() as AddressInfo).port;
+    const fbPort = (fallbackOpenAi.address() as AddressInfo).port;
+
+    const pDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-failover-"));
+    const proxy = await startLlmProxy({
+      port: 0,
+      upstreamUrl: `http://127.0.0.1:${primPort}`,
+      fallbackProviders: [
+        {
+          provider: "openai",
+          upstreamUrl: `http://127.0.0.1:${fbPort}`,
+          model: "gpt-4o",
+          apiKey: "sk-fallback",
+        },
+      ],
+      workspaceDir: pDir,
+    });
+
+    try {
+      const resp = await fetch(`${proxy.url}/v1/messages`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ctxguard-session": "sess-cont",
+        },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-5",
+          system: "You are a surgical debugger.",
+          messages: [
+            {
+              role: "assistant",
+              content: [
+                { type: "tool_use", name: "ctx_read_file", input: { path: "src/auth.ts" } },
+                { type: "text", text: "Inspected src/auth.ts skeleton." },
+              ],
+            },
+            { role: "user", content: "Apply the token expiration fix." },
+          ],
+        }),
+      });
+
+      assert.equal(resp.status, 200);
+      assert.equal(primaryHits, 1);
+      assert.equal(resp.headers.get("x-ctxguard-failover-used"), "true");
+      assert.equal(resp.headers.get("x-ctxguard-failover-provider"), "openai");
+
+      const data = (await resp.json()) as {
+        type: string;
+        content: Array<{ text: string }>;
+      };
+      assert.equal(data.type, "message");
+      assert.equal(data.content[0].text, "Continued seamlessly on GPT-4o");
+      assert.ok(fallbackBodySeen);
+      assert.equal(fallbackBodySeen.model, "gpt-4o");
+      const sysMsg = (fallbackBodySeen.messages as Array<{ role: string; content: string }>)[0];
+      assert.equal(sysMsg.role, "system");
+      assert.equal(sysMsg.content.includes("called ctx_read_file"), true);
+    } finally {
+      await proxy.close();
+      await new Promise<void>((r) => rateLimitedUpstream.close(() => r()));
+      await new Promise<void>((r) => fallbackOpenAi.close(() => r()));
+      fs.rmSync(pDir, { recursive: true, force: true });
     }
   });
 });

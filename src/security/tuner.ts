@@ -1,5 +1,5 @@
-import fs from "node:fs";
 import path from "node:path";
+import { readJsonlRecords } from "../telemetry/context-debt.js";
 import type { SavingsEvent } from "../types.js";
 import type { AuditEntry } from "./audit.js";
 
@@ -18,20 +18,6 @@ export interface PolicyOptimizationReport {
   suggested_default_max_tokens: number;
   suggestions: SuggestedCompressionRule[];
   toml_snippet: string;
-}
-
-function readJsonLines<T>(filePath: string): T[] {
-  if (!fs.existsSync(filePath)) return [];
-  const out: T[] = [];
-  for (const line of fs.readFileSync(filePath, "utf-8").split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      out.push(JSON.parse(line) as T);
-    } catch {
-      // Skip malformed line.
-    }
-  }
-  return out;
 }
 
 function normalizePattern(cmdOrTarget: string): string {
@@ -67,8 +53,8 @@ function inferModeForHotspot(
 export function optimizePolicyFromLogs(workspaceDir = process.cwd()): PolicyOptimizationReport {
   const auditPath = path.join(workspaceDir, ".ctxguard", "audit.jsonl");
   const metricsPath = path.join(workspaceDir, ".ctxguard", "metrics.jsonl");
-  const auditEntries = readJsonLines<AuditEntry>(auditPath);
-  const metricEvents = readJsonLines<SavingsEvent>(metricsPath);
+  const auditEntries = readJsonlRecords<AuditEntry>(auditPath);
+  const metricEvents = readJsonlRecords<SavingsEvent>(metricsPath);
 
   const buckets = new Map<
     string,

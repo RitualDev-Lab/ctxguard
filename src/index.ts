@@ -29,6 +29,7 @@ export * from "./security/redact.js";
 export * from "./security/tuner.js";
 export * from "./security/vault.js";
 export * from "./skill/generator.js";
+export * from "./telemetry/context-debt.js";
 export * from "./telemetry/metrics.js";
 export * from "./telemetry/otel.js";
 export * from "./telemetry/siem.js";

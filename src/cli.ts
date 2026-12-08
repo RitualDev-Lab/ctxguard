@@ -5,6 +5,7 @@ import path from "node:path";
 import { evaluateCiGate } from "./action/gate.js";
 import {
   buildSampleSessionTurns,
+  distillGoldenTrajectory,
   formatBenchmarkReport,
   parseJsonlSession,
   runReplayBenchmark,
@@ -28,13 +29,15 @@ import {
 import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "./mcp/refactor.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
+import type { FallbackProviderTarget, ProviderKind } from "./proxy/router.js";
 import {
   type SignedPolicyBundle,
   applySignedPolicyBundle,
   fetchAndApplyPolicyBundle,
 } from "./security/policy-bundle.js";
 import { optimizePolicyFromLogs } from "./security/tuner.js";
-import { generateSkillMarkdown } from "./skill/generator.js";
+import { distillPlaybookIntoSkillFile, generateSkillMarkdown } from "./skill/generator.js";
+import { analyzeContextDebt, formatContextDebtReport } from "./telemetry/context-debt.js";
 import { type SiemVendor, shipAuditToSiem } from "./telemetry/siem.js";
 
 const VERSION = "0.1.0";
@@ -64,7 +67,8 @@ COMMANDS:
   checkpoint <action>       Manage Plan-and-Verify snapshots (create | diff | rollback | list)
   handoff [opts]            Emit or --verify HMAC-signed Sub-Agent Context Handoff Capsule
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
-  skill [opts]              Generate repo-tailored SKILL.md for coding agents
+  skill [opts]              Generate repo-tailored SKILL.md (or --distill golden trajectories)
+  debt [opts]               Surface Context Debt hotspots & anti-patterns from audit/metrics logs
   audit verify [--json]     Verify HMAC-SHA256 integrity of .ctxguard/audit.jsonl
   audit ship <v> <url>      Stream audit records to SIEM (datadog | splunk | loki)
   policy check <target>     Evaluate ctxguard.toml policy against path, command, or SQL (--type sql)
@@ -382,6 +386,19 @@ async function main(): Promise<void> {
       case "proxy":
       case "dashboard": {
         const upstreamsRaw = getFlagValue(args, "--upstreams");
+        const fallbackRaw =
+          getFlagValue(args, "--fallback-providers") ?? process.env.CTXGUARD_FALLBACK_PROVIDERS;
+        const fallbackProviders: FallbackProviderTarget[] = fallbackRaw
+          ? fallbackRaw
+              .split(",")
+              .map((spec) => spec.trim().split("|"))
+              .filter((parts) => parts.length === 3)
+              .map(([provider, upstreamUrl, model]) => ({
+                provider: provider.trim() as ProviderKind,
+                upstreamUrl: upstreamUrl.trim(),
+                model: model.trim(),
+              }))
+          : [];
         const running = await startLlmProxy({
           port: getNumFlag(args, "--port") ?? 4870,
           host: getFlagValue(args, "--host") ?? "127.0.0.1",
@@ -394,6 +411,7 @@ async function main(): Promise<void> {
             : undefined,
           fastUpstreamUrl: getFlagValue(args, "--fast-upstream"),
           fastModel: getFlagValue(args, "--fast-model"),
+          fallbackProviders,
           workspaceDir: process.cwd(),
           engine,
         });
@@ -415,10 +433,34 @@ async function main(): Promise<void> {
           ? parseJsonlSession(fs.readFileSync(path.resolve(process.cwd(), targetArg), "utf-8"))
           : buildSampleSessionTurns();
         const report = await runReplayBenchmark(turns);
+        if (args.includes("--distill")) {
+          const playbook = distillGoldenTrajectory(report, turns);
+          if (args.includes("--write")) {
+            const outFile = path.resolve(process.cwd(), getFlagValue(args, "--out") ?? "SKILL.md");
+            distillPlaybookIntoSkillFile(process.cwd(), playbook, outFile);
+          }
+          if (args.includes("--json")) {
+            console.log(JSON.stringify({ report, playbook }, null, 2));
+          } else {
+            console.log(`${formatBenchmarkReport(report)}\n\n${playbook.markdown}`);
+          }
+          break;
+        }
         if (args.includes("--json")) {
           console.log(JSON.stringify(report, null, 2));
         } else {
           console.log(formatBenchmarkReport(report));
+        }
+        break;
+      }
+      case "debt": {
+        const report = analyzeContextDebt(process.cwd(), {
+          topN: getNumFlag(args, "--top") ?? 10,
+        });
+        if (args.includes("--json")) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatContextDebtReport(report));
         }
         break;
       }
@@ -572,6 +614,19 @@ async function main(): Promise<void> {
         break;
       }
       case "skill": {
+        if (args.includes("--distill")) {
+          const turns = buildSampleSessionTurns();
+          const report = await runReplayBenchmark(turns);
+          const playbook = distillGoldenTrajectory(report, turns);
+          const outFile = path.resolve(process.cwd(), getFlagValue(args, "--out") ?? "SKILL.md");
+          const updated = distillPlaybookIntoSkillFile(process.cwd(), playbook, outFile);
+          console.log(
+            args.includes("--write")
+              ? `Distilled trajectory into ${updated.path}`
+              : updated.content,
+          );
+          break;
+        }
         const md = generateSkillMarkdown(process.cwd());
         if (args.includes("--write")) {
           const outFile = path.resolve(process.cwd(), getFlagValue(args, "--out") ?? "SKILL.md");

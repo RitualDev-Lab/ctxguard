@@ -9,7 +9,15 @@ import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
 import type { SavingsEvent } from "../types.js";
 import { applySlidingHistoryWindow } from "./history-window.js";
-import { resolveCacheAwareRoute } from "./router.js";
+import {
+  type CanonicalSessionState,
+  type FallbackProviderTarget,
+  buildCanonicalSessionState,
+  isRetryableFailoverStatus,
+  normalizeFailoverResponseBody,
+  resolveCacheAwareRoute,
+  translateCanonicalToProvider,
+} from "./router.js";
 import { type VisionGuardCounters, guardVisionContentPart } from "./vision-guard.js";
 
 export interface PrefixAlignStats {
@@ -511,6 +519,7 @@ export interface LlmProxyOptions {
   upstreamPool?: string[];
   fastUpstreamUrl?: string;
   fastModel?: string;
+  fallbackProviders?: FallbackProviderTarget[];
   workspaceDir?: string;
   engine?: CtxGuardEngine;
   dryRun?: boolean;
@@ -552,10 +561,12 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
   const fastUpstreamUrl = options.fastUpstreamUrl ?? process.env.CTXGUARD_FAST_UPSTREAM;
   const fastModel =
     options.fastModel ?? process.env.CTXGUARD_FAST_MODEL ?? "claude-3-5-haiku-latest";
+  const fallbackProviders = options.fallbackProviders ?? [];
 
   const sseSubscribers = new Set<http.ServerResponse>();
   const sessionPrefixes = new Map<string, PrefixFingerprint>();
   const sessionImageHashes = new Map<string, Map<string, number>>();
+  const canonicalStates = new Map<string, CanonicalSessionState>();
 
   const broadcastTurn = (event: SavingsEvent): void => {
     if (sseSubscribers.size === 0) return;
@@ -652,6 +663,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         });
         parsedBody = aligned.body;
         alignStats = aligned.stats;
+        canonicalStates.set(sessionId, buildCanonicalSessionState(sessionId, parsedBody));
         prevFingerprint = sessionPrefixes.get(sessionId);
         sessionPrefixes.set(sessionId, {
           system_hash: aligned.stats.system_hash,
@@ -752,29 +764,88 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     }
 
     try {
-      const upstreamRes = await fetch(`${routeDecision.upstreamUrl}${reqUrl}`, {
-        method: req.method ?? "POST",
-        headers: forwardHeaders,
-        body: req.method === "GET" || req.method === "HEAD" ? undefined : outboundBody,
-      });
+      let activeRes: Response | null = null;
+      let activeProvider: FallbackProviderTarget["provider"] = "anthropic";
+      let activeModel = String(parsedBody?.model ?? "");
+      let failoverUsed = false;
+      let failoverUpstream = routeDecision.upstreamUrl;
+
+      try {
+        activeRes = await fetch(`${routeDecision.upstreamUrl}${reqUrl}`, {
+          method: req.method ?? "POST",
+          headers: forwardHeaders,
+          body: req.method === "GET" || req.method === "HEAD" ? undefined : outboundBody,
+        });
+      } catch (err) {
+        if (fallbackProviders.length === 0) throw err;
+      }
+
+      const canonical = canonicalStates.get(sessionId);
+      if (
+        fallbackProviders.length > 0 &&
+        canonical &&
+        (!activeRes || isRetryableFailoverStatus(activeRes.status))
+      ) {
+        const wantStream = Boolean(parsedBody?.stream);
+        for (const fb of fallbackProviders) {
+          const translated = translateCanonicalToProvider(canonical, fb, wantStream);
+          const fbHeaders: Record<string, string> = {
+            ...Object.fromEntries(
+              Object.entries(forwardHeaders).filter(
+                ([k]) => fb.provider === "anthropic" || k.toLowerCase() !== "x-api-key",
+              ),
+            ),
+            ...translated.extraHeaders,
+          };
+          try {
+            const candidate = await fetch(
+              `${fb.upstreamUrl.replace(/\/+$/, "")}${translated.path}`,
+              {
+                method: "POST",
+                headers: fbHeaders,
+                body: JSON.stringify(translated.body),
+              },
+            );
+            activeRes = candidate;
+            activeProvider = fb.provider;
+            activeModel = fb.model;
+            failoverUsed = true;
+            failoverUpstream = fb.upstreamUrl;
+            if (!isRetryableFailoverStatus(candidate.status)) {
+              break;
+            }
+          } catch {
+            // Try next fallback provider candidate cleanly.
+          }
+        }
+      }
+
+      if (!activeRes) {
+        throw new Error("All upstream and fallback providers failed");
+      }
 
       const responseHeaders: Record<string, string> = {};
-      upstreamRes.headers.forEach((value, key) => {
-        if (key.toLowerCase() !== "transfer-encoding") {
+      activeRes.headers.forEach((value, key) => {
+        if (key.toLowerCase() !== "transfer-encoding" && key.toLowerCase() !== "content-length") {
           responseHeaders[key] = value;
         }
       });
       responseHeaders["x-ctxguard-sticky-node"] = routeDecision.upstreamUrl;
       responseHeaders["x-ctxguard-route-tier"] = routeDecision.tier;
       responseHeaders["x-ctxguard-route-reason"] = routeDecision.reason;
+      if (failoverUsed) {
+        responseHeaders["x-ctxguard-failover-used"] = "true";
+        responseHeaders["x-ctxguard-failover-provider"] = activeProvider;
+        responseHeaders["x-ctxguard-failover-upstream"] = failoverUpstream;
+      }
       if (alignStats) {
         responseHeaders["x-ctxguard-saved-tokens"] = String(alignStats.saved_tokens);
         responseHeaders["x-ctxguard-redactions"] = String(alignStats.redactions_count);
       }
 
-      const contentType = upstreamRes.headers.get("content-type") ?? "";
+      const contentType = activeRes.headers.get("content-type") ?? "";
       const isSse = contentType.includes("text/event-stream");
-      res.writeHead(upstreamRes.status, responseHeaders);
+      res.writeHead(activeRes.status, responseHeaders);
 
       const usageAcc: ProviderUsageMetrics = {
         input_tokens: 0,
@@ -783,9 +854,9 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         cache_creation_input_tokens: 0,
       };
 
-      if (isSse && upstreamRes.body) {
+      if (isSse && activeRes.body) {
         // Zero-buffering SSE passthrough: write every chunk to client immediately while inspecting usage frames.
-        const reader = upstreamRes.body.getReader();
+        const reader = activeRes.body.getReader();
         const decoder = new TextDecoder();
         let lineBuffer = "";
 
@@ -816,10 +887,23 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         res.end();
         finalizeTurnTelemetry(usageAcc);
       } else {
-        const buf = Buffer.from(await upstreamRes.arrayBuffer());
+        let buf = Buffer.from(await activeRes.arrayBuffer());
         if (contentType.includes("application/json")) {
           try {
-            extractUsageFromPayload(JSON.parse(buf.toString("utf-8")), usageAcc);
+            const parsedRes = JSON.parse(buf.toString("utf-8")) as Record<string, unknown>;
+            extractUsageFromPayload(parsedRes, usageAcc);
+            if (
+              failoverUsed &&
+              reqUrl.startsWith("/v1/messages") &&
+              activeProvider !== "anthropic"
+            ) {
+              buf = Buffer.from(
+                JSON.stringify(
+                  normalizeFailoverResponseBody(activeProvider, parsedRes, activeModel),
+                ),
+                "utf-8",
+              );
+            }
           } catch {
             // Non-JSON error body.
           }

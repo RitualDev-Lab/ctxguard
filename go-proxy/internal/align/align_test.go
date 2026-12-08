@@ -197,3 +197,29 @@ func TestStickyRoutingAndBackgroundFastTiering(t *testing.T) {
 		t.Fatalf("expected background fast tier offload, got %+v", df)
 	}
 }
+
+func TestCrossProviderTranslationAndFailover(t *testing.T) {
+	if !IsRetryableFailoverStatus(http.StatusTooManyRequests) || !IsRetryableFailoverStatus(http.StatusServiceUnavailable) {
+		t.Fatalf("expected 429 and 503 to trigger cross-provider failover")
+	}
+	doc := map[string]any{
+		"system": "Be terse.",
+		"messages": []any{
+			map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "tool_use", "name": "ctx_read_file"},
+				map[string]any{"type": "text", "text": "Fix login"},
+			}},
+		},
+	}
+	state := BuildCanonicalSessionState("s-fail", doc)
+	if len(state.CompletedTools) != 1 || state.CompletedTools[0] != "called ctx_read_file" {
+		t.Fatalf("unexpected canonical completed tools: %+v", state.CompletedTools)
+	}
+
+	ep, payload := TranslateCanonicalToProvider(state, FallbackTarget{
+		Provider: "openai", UpstreamURL: "https://api.openai.com", Model: "gpt-4o",
+	})
+	if ep != "/v1/chat/completions" || payload["model"] != "gpt-4o" {
+		t.Fatalf("unexpected openai translation: ep=%s payload=%+v", ep, payload)
+	}
+}
