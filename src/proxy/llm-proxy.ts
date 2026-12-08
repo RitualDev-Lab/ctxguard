@@ -1,3 +1,4 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { CtxGuardEngine } from "../core/engine.js";
@@ -33,9 +34,20 @@ export {
   type ProviderUsageMetrics,
 };
 
+export interface ProxyTenantKey {
+  key: string;
+  tenantId?: string;
+  role?: "admin" | "tenant";
+}
+
 export interface LlmProxyOptions {
   port?: number;
   host?: string;
+  apiKey?: string;
+  tenantKeys?: ProxyTenantKey[];
+  requireAuth?: boolean;
+  maxSessions?: number;
+  sessionTtlMs?: number;
   upstreamUrl?: string;
   upstreamPool?: string[];
   fastUpstreamUrl?: string;
@@ -51,10 +63,127 @@ export interface RunningProxy {
   server: http.Server;
   url: string;
   port: number;
+  getActiveSessionCount: () => number;
   close: () => Promise<void>;
 }
 
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+const DEFAULT_MAX_SESSIONS = 1000;
+const DEFAULT_SESSION_TTL_MS = 60 * 60 * 1000;
+
+interface BoundedEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+/**
+ * Fixed-capacity LRU + TTL map preventing unbounded session state growth.
+ */
+export class BoundedSessionMap<T> {
+  private readonly store = new Map<string, BoundedEntry<T>>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(maxEntries = DEFAULT_MAX_SESSIONS, ttlMs = DEFAULT_SESSION_TTL_MS) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+    this.ttlMs = Math.max(1, Math.floor(ttlMs));
+  }
+
+  get size(): number {
+    this.pruneExpired();
+    return this.store.size;
+  }
+
+  pruneExpired(now = Date.now()): void {
+    for (const [key, entry] of this.store.entries()) {
+      if (now >= entry.expiresAt) {
+        this.store.delete(key);
+      }
+    }
+  }
+
+  get(key: string, now = Date.now()): T | undefined {
+    const entry = this.store.get(key);
+    if (!entry) return undefined;
+    if (now >= entry.expiresAt) {
+      this.store.delete(key);
+      return undefined;
+    }
+    // Refresh LRU order on read.
+    this.store.delete(key);
+    this.store.set(key, { value: entry.value, expiresAt: now + this.ttlMs });
+    return entry.value;
+  }
+
+  set(key: string, value: T, now = Date.now()): void {
+    this.pruneExpired(now);
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    }
+    while (this.store.size >= this.maxEntries) {
+      const oldest = this.store.keys().next().value;
+      if (oldest === undefined) break;
+      this.store.delete(oldest);
+    }
+    this.store.set(key, { value, expiresAt: now + this.ttlMs });
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+}
+
+function constantTimeTokenEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  const slotSize = Math.max(bufA.length, bufB.length, 64);
+  const paddedA = Buffer.alloc(slotSize + 4);
+  const paddedB = Buffer.alloc(slotSize + 4);
+  paddedA.writeUInt32BE(bufA.length, 0);
+  paddedB.writeUInt32BE(bufB.length, 0);
+  bufA.copy(paddedA, 4);
+  bufB.copy(paddedB, 4);
+  return timingSafeEqual(paddedA, paddedB);
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return normalized === "127.0.0.1" || normalized === "localhost" || normalized === "::1";
+}
+
+function extractProxyCredential(req: http.IncomingMessage): string {
+  const proxyToken = req.headers["x-ctxguard-token"];
+  if (typeof proxyToken === "string" && proxyToken.trim()) {
+    return proxyToken.trim();
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.toLowerCase().startsWith("bearer ")) {
+    return authHeader.slice(7).trim();
+  }
+  const apiKeyHeader = req.headers["x-api-key"];
+  if (typeof apiKeyHeader === "string" && apiKeyHeader.trim()) {
+    return apiKeyHeader.trim();
+  }
+  return "";
+}
+
+function parseEnvTenantKeys(): ProxyTenantKey[] {
+  const raw = process.env.CTXGUARD_PROXY_TENANT_KEYS;
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is ProxyTenantKey =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof (item as ProxyTenantKey).key === "string" &&
+        (item as ProxyTenantKey).key.length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
 
 class PayloadTooLargeError extends Error {
   constructor(limitBytes: number) {
@@ -106,27 +235,89 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     options.maxBodyBytes ??
     (Number.isFinite(envMaxBody) && envMaxBody > 0 ? envMaxBody : DEFAULT_MAX_BODY_BYTES);
 
-  const sseSubscribers = new Set<http.ServerResponse>();
-  const sessionPrefixes = new Map<string, PrefixFingerprint>();
-  const sessionImageHashes = new Map<string, Map<string, number>>();
-  const canonicalStates = new Map<string, CanonicalSessionState>();
+  const host = options.host ?? "127.0.0.1";
+  const adminApiKey = options.apiKey ?? process.env.CTXGUARD_PROXY_API_KEY ?? "";
+  const tenantKeys = options.tenantKeys ?? parseEnvTenantKeys();
+  const isProduction = process.env.NODE_ENV === "production";
+  const authEnabled =
+    Boolean(adminApiKey) ||
+    tenantKeys.length > 0 ||
+    options.requireAuth === true ||
+    isProduction ||
+    !isLoopbackHost(host);
+  const resolvedAdminKey =
+    adminApiKey || (authEnabled && tenantKeys.length === 0 ? randomBytes(24).toString("hex") : "");
+
+  const envMaxSessions = Number.parseInt(process.env.CTXGUARD_MAX_SESSIONS ?? "", 10);
+  const maxSessions =
+    options.maxSessions ??
+    (Number.isFinite(envMaxSessions) && envMaxSessions > 0 ? envMaxSessions : DEFAULT_MAX_SESSIONS);
+  const envSessionTtl = Number.parseInt(process.env.CTXGUARD_SESSION_TTL_MS ?? "", 10);
+  const sessionTtlMs =
+    options.sessionTtlMs ??
+    (Number.isFinite(envSessionTtl) && envSessionTtl > 0 ? envSessionTtl : DEFAULT_SESSION_TTL_MS);
+
+  const sseSubscribers = new Map<http.ServerResponse, { tenantId?: string; sessionId?: string }>();
+  const sessionPrefixes = new BoundedSessionMap<PrefixFingerprint>(maxSessions, sessionTtlMs);
+  const sessionImageHashes = new BoundedSessionMap<Map<string, number>>(maxSessions, sessionTtlMs);
+  const canonicalStates = new BoundedSessionMap<CanonicalSessionState>(maxSessions, sessionTtlMs);
+
+  const authenticateProxyAdminOrTenant = (
+    req: http.IncomingMessage,
+  ): { authorized: boolean; tenantId?: string; isAdmin: boolean } => {
+    const token = extractProxyCredential(req);
+    if (!authEnabled) {
+      return { authorized: true, isAdmin: true };
+    }
+    if (!token) {
+      return { authorized: false, isAdmin: false };
+    }
+    if (resolvedAdminKey && constantTimeTokenEquals(token, resolvedAdminKey)) {
+      return { authorized: true, isAdmin: true };
+    }
+    for (const entry of tenantKeys) {
+      if (entry.key && constantTimeTokenEquals(token, entry.key)) {
+        return {
+          authorized: true,
+          tenantId: entry.tenantId,
+          isAdmin: entry.role === "admin",
+        };
+      }
+    }
+    return { authorized: false, isAdmin: false };
+  };
 
   const broadcastTurn = (event: SavingsEvent): void => {
     if (sseSubscribers.size === 0) return;
-    const payload = JSON.stringify({ event, summary: engine.metrics.summarize(20) });
-    for (const sub of sseSubscribers) {
-      if (!sub.writableEnded) {
-        sub.write(`data: ${payload}\n\n`);
-      } else {
+    const evTenant = event.tenant_id ?? event.user_id;
+    for (const [sub, scope] of sseSubscribers.entries()) {
+      if (sub.writableEnded) {
         sseSubscribers.delete(sub);
+        continue;
       }
+      if (scope.tenantId && evTenant !== scope.tenantId) {
+        continue;
+      }
+      if (scope.sessionId && event.session_id !== scope.sessionId) {
+        continue;
+      }
+      const payload = JSON.stringify({
+        event,
+        summary: engine.metrics.summarize(20, {
+          tenantId: scope.tenantId,
+          sessionId: scope.sessionId,
+        }),
+      });
+      sub.write(`data: ${payload}\n\n`);
     }
   };
 
   const server = http.createServer(async (req, res) => {
-    const reqUrl = req.url ?? "/";
+    const parsedReqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = parsedReqUrl.pathname;
+    const reqUrl = `${pathname}${parsedReqUrl.search}`;
 
-    if (req.method === "GET" && reqUrl === "/healthz") {
+    if (req.method === "GET" && pathname === "/healthz") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
@@ -135,44 +326,91 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
           prefix_alignment: engine.policy.prefix_alignment,
           adaptive_budget: engine.policy.adaptive_budget,
           redact_secrets: engine.policy.redact_secrets,
+          auth_required: authEnabled,
+          active_sessions: sessionPrefixes.size,
+          max_sessions: maxSessions,
+          session_ttl_ms: sessionTtlMs,
           sse_streaming: true,
         }),
       );
       return;
     }
 
-    if (req.method === "GET" && reqUrl === "/events") {
-      res.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
-      });
-      res.write(`data: ${JSON.stringify({ summary: engine.metrics.summarize(20) })}\n\n`);
-      sseSubscribers.add(res);
-      req.on("close", () => {
-        sseSubscribers.delete(res);
-      });
-      return;
-    }
+    const isTelemetryOrDashboardRoute =
+      req.method === "GET" &&
+      (pathname === "/events" ||
+        pathname === "/metrics" ||
+        pathname === "/api/stats" ||
+        pathname === "/dashboard" ||
+        pathname === "/");
 
-    if (req.method === "GET" && reqUrl === "/metrics") {
-      const summary = engine.metrics.summarize(50);
-      res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
-      res.end(formatPrometheusMetrics(summary));
-      return;
-    }
+    if (isTelemetryOrDashboardRoute) {
+      const auth = authenticateProxyAdminOrTenant(req);
+      if (!auth.authorized) {
+        res.writeHead(401, {
+          "content-type": "application/json",
+          "www-authenticate": 'Bearer realm="ctxguard-proxy"',
+        });
+        res.end(JSON.stringify({ error: "Unauthorized: valid bearer token or API key required" }));
+        return;
+      }
 
-    if (req.method === "GET" && reqUrl === "/api/stats") {
-      const summary = engine.metrics.summarize(50);
-      const audit = engine.audit.verify();
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ...summary, audit }, null, 2));
-      return;
-    }
+      const queryTenant = parsedReqUrl.searchParams.get("tenant") ?? undefined;
+      const querySession = parsedReqUrl.searchParams.get("session") ?? undefined;
+      if (auth.tenantId && queryTenant && queryTenant !== auth.tenantId) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden: tenant scope mismatch" }));
+        return;
+      }
+      const effectiveTenantId = auth.tenantId ?? (auth.isAdmin ? queryTenant : undefined);
+      const filter =
+        effectiveTenantId || querySession
+          ? { tenantId: effectiveTenantId, sessionId: querySession }
+          : undefined;
 
-    if (req.method === "GET" && (reqUrl === "/dashboard" || reqUrl === "/")) {
+      if (pathname === "/events") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        });
+        res.write(`data: ${JSON.stringify({ summary: engine.metrics.summarize(20, filter) })}\n\n`);
+        sseSubscribers.set(res, { tenantId: effectiveTenantId, sessionId: querySession });
+        req.on("close", () => {
+          sseSubscribers.delete(res);
+        });
+        return;
+      }
+
+      if (pathname === "/metrics") {
+        const summary = engine.metrics.summarize(50, filter);
+        res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
+        res.end(formatPrometheusMetrics(summary));
+        return;
+      }
+
+      if (pathname === "/api/stats") {
+        const summary = engine.metrics.summarize(50, filter);
+        const audit = engine.audit.verify();
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify(
+            {
+              ...summary,
+              audit,
+              ...(effectiveTenantId ? { tenant_scope: effectiveTenantId } : {}),
+              ...(querySession ? { session_scope: querySession } : {}),
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      const scopedSummary = engine.metrics.summarize(20, filter);
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(renderDashboardHtml(engine));
+      res.end(renderDashboardHtml(engine, scopedSummary));
       return;
     }
 
@@ -195,13 +433,30 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
       throw err;
     }
     const userIdHeader = req.headers["x-ctxguard-user"] ?? req.headers["x-user-id"];
+    const tenantHeader = req.headers["x-ctxguard-tenant"];
     const sessionHeader = req.headers["x-ctxguard-session"] ?? req.headers["x-session-id"];
+    const proxyToken = req.headers["x-ctxguard-token"];
+    let authenticatedTenantId: string | undefined;
+    if (typeof proxyToken === "string" && proxyToken.trim()) {
+      const tok = proxyToken.trim();
+      for (const entry of tenantKeys) {
+        if (entry.key && constantTimeTokenEquals(tok, entry.key)) {
+          authenticatedTenantId = entry.tenantId;
+          break;
+        }
+      }
+    }
     const userId =
       typeof userIdHeader === "string" && userIdHeader.trim()
         ? userIdHeader.trim()
         : (process.env.CTXGUARD_USER ?? "proxy-client");
-    const sessionId =
+    const tenantId =
+      authenticatedTenantId ??
+      (typeof tenantHeader === "string" && tenantHeader.trim() ? tenantHeader.trim() : userId);
+    const rawSessionId =
       typeof sessionHeader === "string" && sessionHeader.trim() ? sessionHeader.trim() : userId;
+    const sessionId = rawSessionId;
+    const sessionStateKey = `${tenantId}:${sessionId}`;
 
     let outboundBody = rawBody;
     let alignStats: PrefixAlignStats | null = null;
@@ -211,10 +466,10 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     if (req.method === "POST" && rawBody.trim().startsWith("{")) {
       try {
         const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-        let imgMap = sessionImageHashes.get(sessionId);
+        let imgMap = sessionImageHashes.get(sessionStateKey);
         if (!imgMap) {
           imgMap = new Map<string, number>();
-          sessionImageHashes.set(sessionId, imgMap);
+          sessionImageHashes.set(sessionStateKey, imgMap);
         }
         const aligned = alignPromptPayload(parsed, {
           prefixAlignment: engine.policy.prefix_alignment,
@@ -223,9 +478,9 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         });
         parsedBody = aligned.body;
         alignStats = aligned.stats;
-        canonicalStates.set(sessionId, buildCanonicalSessionState(sessionId, parsedBody));
-        prevFingerprint = sessionPrefixes.get(sessionId);
-        sessionPrefixes.set(sessionId, {
+        canonicalStates.set(sessionStateKey, buildCanonicalSessionState(sessionId, parsedBody));
+        prevFingerprint = sessionPrefixes.get(sessionStateKey);
+        sessionPrefixes.set(sessionStateKey, {
           system_hash: aligned.stats.system_hash,
           tools_hash: aligned.stats.tools_hash,
           seen_turns: (prevFingerprint?.seen_turns ?? 0) + 1,
@@ -258,6 +513,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
 
       const ev: SavingsEvent = {
         timestamp: new Date().toISOString(),
+        tenant_id: tenantId,
         user_id: userId,
         session_id: sessionId,
         command: `proxy:${reqUrl}`,
@@ -318,7 +574,15 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     const forwardHeaders: Record<string, string> = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const lower = k.toLowerCase();
-      if (lower === "host" || lower === "content-length" || lower === "connection") continue;
+      if (
+        lower === "host" ||
+        lower === "content-length" ||
+        lower === "connection" ||
+        lower === "x-ctxguard-token" ||
+        lower === "x-ctxguard-tenant"
+      ) {
+        continue;
+      }
       if (typeof v === "string") forwardHeaders[k] = v;
       else if (Array.isArray(v)) forwardHeaders[k] = v.join(", ");
     }
@@ -340,7 +604,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
         if (fallbackProviders.length === 0) throw err;
       }
 
-      const canonical = canonicalStates.get(sessionId);
+      const canonical = canonicalStates.get(sessionStateKey);
       if (
         fallbackProviders.length > 0 &&
         canonical &&
@@ -482,7 +746,6 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     }
   });
 
-  const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 4870;
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -495,12 +758,16 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
     server,
     port: actualPort,
     url: `http://${host}:${actualPort}`,
+    getActiveSessionCount: () => sessionPrefixes.size,
     close: () =>
       new Promise<void>((resolve, reject) => {
-        for (const sub of sseSubscribers) {
+        for (const sub of sseSubscribers.keys()) {
           if (!sub.writableEnded) sub.end();
         }
         sseSubscribers.clear();
+        sessionPrefixes.clear();
+        sessionImageHashes.clear();
+        canonicalStates.clear();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

@@ -182,6 +182,10 @@ export async function dispatchCliCommand(
       const running = await startLlmProxy({
         port: getNumFlag(args, "--port") ?? 4870,
         host: getFlagValue(args, "--host") ?? "127.0.0.1",
+        apiKey: getFlagValue(args, "--api-key"),
+        requireAuth: args.includes("--require-auth"),
+        maxSessions: getNumFlag(args, "--max-sessions"),
+        sessionTtlMs: getNumFlag(args, "--session-ttl-ms"),
         upstreamUrl: getFlagValue(args, "--upstream"),
         upstreamPool: upstreamsRaw
           ? upstreamsRaw

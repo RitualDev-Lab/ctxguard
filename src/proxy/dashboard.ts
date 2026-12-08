@@ -1,4 +1,5 @@
 import type { CtxGuardEngine } from "../core/engine.js";
+import type { StatsSummary } from "../types.js";
 
 function escapeHtml(text: string): string {
   return text
@@ -8,8 +9,11 @@ function escapeHtml(text: string): string {
     .replaceAll('"', "&quot;");
 }
 
-export function renderDashboardHtml(engine: CtxGuardEngine): string {
-  const summary = engine.metrics.summarize(20);
+export function renderDashboardHtml(
+  engine: CtxGuardEngine,
+  summaryOverride?: StatsSummary,
+): string {
+  const summary = summaryOverride ?? engine.metrics.summarize(20);
   const audit = engine.audit.verify();
   const auditBadge = audit.valid
     ? `<span class="badge ok">HMAC Chain Valid (${audit.total_entries} entries)</span>`

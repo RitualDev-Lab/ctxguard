@@ -33,7 +33,7 @@ export class SavingsMetricsStore {
     }
   }
 
-  summarize(limit = 10): StatsSummary {
+  summarize(limit = 10, filter?: { tenantId?: string; sessionId?: string }): StatsSummary {
     if (!fs.existsSync(this.filePath)) {
       return {
         total_events: 0,
@@ -75,6 +75,12 @@ export class SavingsMetricsStore {
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line) as SavingsEvent;
+        if (filter?.tenantId && (parsed.tenant_id ?? parsed.user_id) !== filter.tenantId) {
+          continue;
+        }
+        if (filter?.sessionId && parsed.session_id !== filter.sessionId) {
+          continue;
+        }
         events.push(parsed);
         const evRaw = parsed.raw_tokens || 0;
         const evKept = parsed.kept_tokens || 0;
