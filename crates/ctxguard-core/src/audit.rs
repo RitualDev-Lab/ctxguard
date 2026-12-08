@@ -11,6 +11,10 @@ pub struct AuditEntry {
     pub timestamp: String,
     pub actor: String,
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub action: String,
     pub target: String,
     pub decision: String,
@@ -53,9 +57,46 @@ pub fn sign_entry(
     kept_tokens: usize,
     prev_hash: &str,
 ) -> AuditEntry {
-    let canonical = format!(
+    sign_entry_with_source(
+        secret,
+        seq,
+        timestamp,
+        actor,
+        session_id,
+        None,
+        action,
+        target,
+        decision,
+        redactions_count,
+        raw_tokens,
+        kept_tokens,
+        prev_hash,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_entry_with_source(
+    secret: &[u8],
+    seq: u64,
+    timestamp: &str,
+    actor: &str,
+    session_id: &str,
+    source: Option<&str>,
+    action: &str,
+    target: &str,
+    decision: &str,
+    redactions_count: usize,
+    raw_tokens: usize,
+    kept_tokens: usize,
+    prev_hash: &str,
+) -> AuditEntry {
+    let mut canonical = format!(
         "{seq}|{timestamp}|{actor}|{session_id}|{action}|{target}|{decision}|{redactions_count}|{raw_tokens}|{kept_tokens}|{prev_hash}"
     );
+    if let Some(src) = source {
+        canonical.push('|');
+        canonical.push_str(src);
+    }
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC takes any key length");
     mac.update(canonical.as_bytes());
     let entry_hmac = hex_encode(&mac.finalize().into_bytes());
@@ -65,6 +106,8 @@ pub fn sign_entry(
         timestamp: timestamp.to_string(),
         actor: actor.to_string(),
         session_id: session_id.to_string(),
+        source: source.map(|s| s.to_string()),
+        trace_id: None,
         action: action.to_string(),
         target: target.to_string(),
         decision: decision.to_string(),
@@ -96,12 +139,13 @@ pub fn verify_chain(secret: &[u8], entries: &[AuditEntry]) -> AuditVerifyResult 
                 reason: Some("prev_hash chain broken".to_string()),
             };
         }
-        let recomputed = sign_entry(
+        let recomputed = sign_entry_with_source(
             secret,
             entry.seq,
             &entry.timestamp,
             &entry.actor,
             &entry.session_id,
+            entry.source.as_deref(),
             &entry.action,
             &entry.target,
             &entry.decision,

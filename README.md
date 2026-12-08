@@ -103,6 +103,10 @@ npx @ritualdev-lab/ctxguard symbol verifyToken --impact
 npx @ritualdev-lab/ctxguard path handleLogin querySession
 npx @ritualdev-lab/ctxguard refactor rename oldFn newFn --dry-run
 npx @ritualdev-lab/ctxguard checkpoint create --label pre-edit
+# Run risky commands inside an isolated CoW overlay & inspect unified security fabric
+npx @ritualdev-lab/ctxguard sandbox -- npm test
+npx @ritualdev-lab/ctxguard policy check "DROP TABLE users" --type sql
+npx @ritualdev-lab/ctxguard fabric status
 npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 ```
 
@@ -112,7 +116,7 @@ npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 
 - `ctx_read_file` — Policy-checked AST skeleton on first read, SHA-256 unchanged stub or line diff on subsequent reads.
 - `ctx_read_span` — Inclusive line slice for targeted inspection.
-- `ctx_exec` — Sandboxed command execution with ANSI/test-noise stripping, deduplication, and token budgeting.
+- `ctx_exec` / `ctx_sandbox_exec` — Sandboxed command execution (including Copy-on-Write ephemeral filesystem & network isolation via `cow: true`) with ANSI stripping, deduplication, and patchset extraction.
 - `ctx_compact_log` — Compress arbitrary logs with pre-ingestion secret redaction.
 - `ctx_fold_json` — Fold deep JSON payloads while keeping schemas and counts.
 - `ctx_stats` — Multi-user savings telemetry, USD saved, redactions, and cache hits.

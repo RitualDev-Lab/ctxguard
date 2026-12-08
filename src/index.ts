@@ -19,6 +19,7 @@ export * from "./proxy/history-window.js";
 export * from "./proxy/llm-proxy.js";
 export * from "./proxy/router.js";
 export * from "./proxy/vision-guard.js";
+export * from "./sandbox/cow-runner.js";
 export * from "./security/audit.js";
 export * from "./security/circuit-breaker.js";
 export * from "./security/dlp.js";
