@@ -2146,4 +2146,147 @@ rl.on('line', (line) => {
       fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
+
+  it("enforces bearer auth, tenant-scoped SSE/stats isolation, and LRU/TTL session eviction on HTTP LLM proxy", async () => {
+    const { BoundedSessionMap } = await import("../src/proxy/llm-proxy.js");
+    const lru = new BoundedSessionMap<string>(2, 1000);
+    lru.set("a", "1", 100);
+    lru.set("b", "2", 200);
+    assert.equal(lru.get("a", 300), "1"); // refreshes "a" recency
+    lru.set("c", "3", 400); // evicts "b" (oldest LRU)
+    assert.equal(lru.get("b", 450), undefined);
+    assert.equal(lru.get("a", 450), "1");
+    assert.equal(lru.get("c", 450), "3");
+    assert.equal(lru.get("a", 2000), undefined); // expired by TTL
+
+    const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-proxy-hardened-"));
+    const engine = new CtxGuardEngine(wsDir, true);
+    const proxy = await startLlmProxy({
+      port: 0,
+      workspaceDir: wsDir,
+      engine,
+      dryRun: true,
+      apiKey: "root-admin-secret",
+      tenantKeys: [
+        { key: "tok-acme-secret", tenantId: "acme" },
+        { key: "tok-beta-secret", tenantId: "beta" },
+      ],
+      maxSessions: 2,
+      sessionTtlMs: 60_000,
+    });
+
+    const sseAcmeCtrl = new AbortController();
+    const sseBetaCtrl = new AbortController();
+    const sseAcmeChunks: string[] = [];
+    const sseBetaChunks: string[] = [];
+    const pumpSse = async (res: Response, out: string[]) => {
+      const reader = res.body?.getReader();
+      if (!reader) return;
+      const dec = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          out.push(dec.decode(value, { stream: true }));
+        }
+      } catch {
+        // aborted
+      }
+    };
+
+    try {
+      const hz = await fetch(`${proxy.url}/healthz`);
+      assert.equal(hz.status, 200);
+      const hzJson = (await hz.json()) as { auth_required: boolean; max_sessions: number };
+      assert.equal(hzJson.auth_required, true);
+      assert.equal(hzJson.max_sessions, 2);
+
+      // Unauthenticated telemetry & dashboard endpoints fail closed with 401
+      for (const route of ["/metrics", "/api/stats", "/dashboard", "/events"]) {
+        const unauth = await fetch(`${proxy.url}${route}`);
+        assert.equal(unauth.status, 401, `Expected 401 on unauthenticated ${route}`);
+      }
+
+      // Cross-tenant query override blocked with 403
+      const forbidden = await fetch(`${proxy.url}/api/stats?tenant=acme`, {
+        headers: { Authorization: "Bearer tok-beta-secret" },
+      });
+      assert.equal(forbidden.status, 403);
+
+      // Subscribe SSE per tenant
+      const [resAcmeSse, resBetaSse] = await Promise.all([
+        fetch(`${proxy.url}/events`, {
+          headers: { Authorization: "Bearer tok-acme-secret" },
+          signal: sseAcmeCtrl.signal,
+        }),
+        fetch(`${proxy.url}/events`, {
+          headers: { Authorization: "Bearer tok-beta-secret" },
+          signal: sseBetaCtrl.signal,
+        }),
+      ]);
+      void pumpSse(resAcmeSse, sseAcmeChunks);
+      void pumpSse(resBetaSse, sseBetaChunks);
+
+      // Post 3 distinct sessions for tenant acme -> active sessions bounded to maxSessions=2
+      for (const sid of ["s-1", "s-2", "s-3"]) {
+        const res = await fetch(`${proxy.url}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-ctxguard-token": "tok-acme-secret",
+            "x-ctxguard-user": "alice",
+            "x-ctxguard-session": sid,
+          },
+          body: JSON.stringify({
+            system: "Enterprise system instructions ".repeat(6),
+            messages: [{ role: "user", content: `ping ${sid}` }],
+          }),
+        });
+        assert.equal(res.status, 200);
+      }
+      assert.equal(proxy.getActiveSessionCount(), 2);
+
+      await new Promise((r) => setTimeout(r, 120));
+
+      const acmeStream = sseAcmeChunks.join("");
+      const betaStream = sseBetaChunks.join("");
+      assert.match(acmeStream, /"tenant_id":"acme"/);
+      assert.doesNotMatch(betaStream, /"tenant_id":"acme"/);
+
+      const acmeStats = (await (
+        await fetch(`${proxy.url}/api/stats`, {
+          headers: { Authorization: "Bearer tok-acme-secret" },
+        })
+      ).json()) as { total_events: number; tenant_scope?: string };
+      assert.equal(acmeStats.total_events, 3);
+      assert.equal(acmeStats.tenant_scope, "acme");
+
+      const betaStats = (await (
+        await fetch(`${proxy.url}/api/stats`, {
+          headers: { Authorization: "Bearer tok-beta-secret" },
+        })
+      ).json()) as { total_events: number; tenant_scope?: string };
+      assert.equal(betaStats.total_events, 0);
+      assert.equal(betaStats.tenant_scope, "beta");
+
+      const betaMetrics = await (
+        await fetch(`${proxy.url}/metrics`, {
+          headers: { Authorization: "Bearer tok-beta-secret" },
+        })
+      ).text();
+      assert.doesNotMatch(betaMetrics, /user_id="alice"/);
+
+      const adminDash = await fetch(`${proxy.url}/dashboard`, {
+        headers: { Authorization: "Bearer root-admin-secret" },
+      });
+      assert.equal(adminDash.status, 200);
+      assert.match(await adminDash.text(), /alice/);
+    } finally {
+      sseAcmeCtrl.abort();
+      sseBetaCtrl.abort();
+      await proxy.close();
+      engine.close();
+      fs.rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
 });

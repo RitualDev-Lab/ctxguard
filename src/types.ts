@@ -37,6 +37,7 @@ export interface CompactOptions {
 
 export interface SavingsEvent {
   timestamp: string;
+  tenant_id?: string;
   user_id?: string;
   session_id?: string;
   command: string;
