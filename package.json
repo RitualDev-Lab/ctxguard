@@ -2,7 +2,7 @@
   "name": "@ritualdev-lab/ctxguard",
   "mcpName": "io.github.RitualDev-Lab/ctxguard",
   "version": "0.1.2",
-  "description": "Open-source MCP Context & LLM Reverse Proxy reducing AI coding-agent token bloat 70%+ via 13-language Rust Tree-sitter AST skeletons, log dedup, KV prompt-cache alignment, and pre-ingestion secret redaction.",
+  "description": "MCP context proxy cutting AI coding-agent token bloat 70%+ via Tree-sitter AST, KV cache & DLP.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
