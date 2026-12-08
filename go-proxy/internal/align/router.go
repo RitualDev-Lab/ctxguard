@@ -101,6 +101,7 @@ type FallbackTarget struct {
 	Provider    string `json:"provider"`
 	UpstreamURL string `json:"upstream_url"`
 	Model       string `json:"model"`
+	APIKey      string `json:"api_key,omitempty"`
 }
 
 // CanonicalSessionState holds provider-neutral compressed session turns for 429/5xx continuity.

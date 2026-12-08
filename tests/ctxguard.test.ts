@@ -45,9 +45,13 @@ import {
 } from "../src/security/policy-bundle.js";
 import {
   buildUnifiedFabricContract,
+  defaultPolicy,
+  evaluatePathPolicy,
   evaluateSqlPolicy,
   parsePolicyToml,
+  resolveContainedRealPath,
 } from "../src/security/policy.js";
+import { timingSafeEqualHex } from "../src/security/secret.js";
 import { optimizePolicyFromLogs } from "../src/security/tuner.js";
 import { SessionSecretVault } from "../src/security/vault.js";
 import { distillPlaybookIntoSkillFile, generateSkillMarkdown } from "../src/skill/generator.js";
@@ -1763,6 +1767,287 @@ max_result_rows = 250
       localEngine.close();
       await new Promise<void>((r) => cpServer.close(() => r()));
       fs.rmSync(cDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses CSPRNG workspace secrets, signs trace_id in audit ledger, enforces proxy maxBodyBytes, and validates constant-time hex", async () => {
+    const sDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-p1-sec-"));
+    const prevEnv = process.env.CTXGUARD_AUDIT_SECRET;
+    // biome-ignore lint/performance/noDelete: test env cleanup
+    delete process.env.CTXGUARD_AUDIT_SECRET;
+
+    try {
+      const ledgerA = new HmacAuditLedger(sDir);
+      const ledgerB = new HmacAuditLedger(sDir);
+      const vaultA = new SessionSecretVault(sDir);
+      const vaultB = new SessionSecretVault(sDir);
+
+      const secretPath = path.join(sDir, ".ctxguard", ".secret");
+      assert.equal(fs.existsSync(secretPath), true);
+      const wsSecret = fs.readFileSync(secretPath, "utf-8").trim();
+      assert.ok(wsSecret.length >= 64);
+      assert.notEqual(wsSecret, "ctxguard-local-dev-hmac-key");
+
+      // Independent audit instances on same workspace verify trace_id mutations
+      ledgerA.append({
+        actor: "sec-user",
+        action: "mcp:read_file",
+        target: "src/app.ts",
+        trace_id: "trace-original-001",
+        decision: "allow",
+        redactions_count: 0,
+        raw_tokens: 100,
+        kept_tokens: 25,
+      });
+      assert.equal(ledgerB.verify().valid, true);
+
+      const auditLines = fs.readFileSync(ledgerA.filePath, "utf-8").trim().split("\n");
+      const entry = JSON.parse(auditLines[0]) as Record<string, unknown>;
+      entry.trace_id = "trace-tampered-999";
+      fs.writeFileSync(ledgerA.filePath, `${JSON.stringify(entry)}\n`, "utf-8");
+      assert.equal(ledgerB.verify().valid, false);
+
+      // Independent vault instances share the same workspace CSPRNG key cleanly
+      const masked = vaultA.pseudonymize(`AKIA${"IOSFODNN7EXAMPLE"}`, "p1-sess");
+      assert.equal(masked.vault_tokens_created, 1);
+      const restored = vaultB.rehydrateForExec(masked.text, "p1-sess");
+      assert.equal(restored.text.includes("IOSFODNN7EXAMPLE"), true);
+
+      // Constant-time hex matcher
+      assert.equal(timingSafeEqualHex("deadbeef", "DEADBEEF"), true);
+      assert.equal(timingSafeEqualHex("deadbeef", "deadbeee"), false);
+      assert.equal(timingSafeEqualHex("", ""), false);
+
+      // TS LLM proxy rejects oversized request bodies with HTTP 413
+      const proxy = await startLlmProxy({
+        port: 0,
+        workspaceDir: sDir,
+        maxBodyBytes: 128,
+        dryRun: true,
+      });
+      try {
+        const res = await fetch(`${proxy.url}/v1/messages`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ payload: "x".repeat(512) }),
+        });
+        assert.equal(res.status, 413);
+      } finally {
+        await proxy.close();
+      }
+    } finally {
+      if (prevEnv !== undefined) {
+        process.env.CTXGUARD_AUDIT_SECRET = prevEnv;
+      }
+      fs.rmSync(sDir, { recursive: true, force: true });
+    }
+  });
+
+  it("parses TOML with inline comments, quoted commas, and rejects crashed MCP stdio servers promptly", async () => {
+    const policy = parsePolicyToml(`
+# Policy with inline comments and commas inside strings
+[security]
+enforce_sandbox = true # inline boolean comment must NOT make this false
+cow_enabled = true # inline comment
+blocked_commands = [
+  "echo 'a,b'", # comment after array item
+  "rm -rf / # inside-string"
+]
+`);
+    assert.equal(policy.enforce_sandbox, true);
+    assert.equal(policy.cow_enabled, true);
+    assert.deepEqual(policy.blocked_commands, ["echo 'a,b'", "rm -rf / # inside-string"]);
+
+    const router = new McpMetaRouter();
+    router.registerServer({
+      name: "crashing-srv",
+      command: process.execPath,
+      args: ["-e", "process.stderr.write('boom'); process.exit(2);"],
+    });
+    router.registerTool({
+      server: "crashing-srv",
+      name: "broken_tool",
+      description: "Crashes immediately",
+    });
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () => router.invokeTool({ server: "crashing-srv", tool: "broken_tool", args: {} }),
+      /exited prematurely/i,
+    );
+    assert.ok(
+      Date.now() - t0 < 5000,
+      "Crashed MCP server should reject immediately, not hit 15s timeout",
+    );
+  });
+
+  it("pools persistent downstream stdio MCP servers across tool calls and matches Rust TOML parity schema", async () => {
+    const pDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-p3-"));
+    try {
+      const parityToml = `
+[security]
+redact_secrets = true # inline boolean comment
+enforce_sandbox = true
+shared_vault_enabled = true
+default_max_tokens = 1800
+
+[sandbox]
+cow_enabled = true # keep enabled
+sandbox_allow_network = false
+allow_external_paths = false
+denied_paths = [".env*", ".ssh", "secrets,prod.json"]
+blocked_commands = [
+  "echo 'a,b'", # comment after item
+  "rm -rf / # literal"
+]
+
+[cache]
+prefix_alignment = true
+adaptive_budget = false
+max_identical_failures = 7
+max_session_tokens = 125000
+`;
+      const policy = parsePolicyToml(parityToml);
+      assert.equal(policy.redact_secrets, true);
+      assert.equal(policy.enforce_sandbox, true);
+      assert.equal(policy.cow_enabled, true);
+      assert.equal(policy.sandbox_allow_network, false);
+      assert.equal(policy.default_max_tokens, 1800);
+      assert.equal(policy.adaptive_budget, false);
+      assert.equal(policy.max_identical_failures, 7);
+      assert.equal(policy.max_session_tokens, 125000);
+      assert.deepEqual(policy.denied_paths, [".env*", ".ssh", "secrets,prod.json"]);
+      assert.deepEqual(policy.blocked_commands, ["echo 'a,b'", "rm -rf / # literal"]);
+
+      const srvScript = path.join(pDir, "mock-mcp-srv.cjs");
+      fs.writeFileSync(
+        srvScript,
+        `
+const rl = require('node:readline').createInterface({ input: process.stdin });
+let initCount = 0;
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    initCount += 1;
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { ok: true, initCount } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { initCount, echo: msg.params.arguments.val } }) + '\\n');
+  }
+});
+`,
+        "utf-8",
+      );
+
+      const router = new McpMetaRouter();
+      router.registerServer({ name: "pooled-srv", command: process.execPath, args: [srvScript] });
+      router.registerTool({
+        server: "pooled-srv",
+        name: "echo_val",
+        description: "Echo input value",
+      });
+
+      const first = await router.invokeTool({
+        server: "pooled-srv",
+        tool: "echo_val",
+        args: { val: "one" },
+      });
+      const second = await router.invokeTool({
+        server: "pooled-srv",
+        tool: "echo_val",
+        args: { val: "two" },
+      });
+      assert.equal(first.ok, true);
+      assert.equal(second.ok, true);
+      assert.equal(router.pooledSessionCount, 1);
+      assert.equal(JSON.parse(first.output).initCount, 1);
+      assert.equal(JSON.parse(second.output).initCount, 1);
+      assert.equal(JSON.parse(second.output).echo, "two");
+      await router.close();
+      assert.equal(router.pooledSessionCount, 0);
+    } finally {
+      fs.rmSync(pDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces Phase 4 vault scrypt KDF, out-of-band shell secrets, symlink containment, ReDoS rejection, CoW isolation, and diagnostics", async () => {
+    const p4Root = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-p4-"));
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-outside-"));
+    try {
+      // 1. Vault uses scrypt + random salt, and surfaces diagnostics when tampered
+      const vault = new SessionSecretVault(p4Root, "master-pass-123");
+      const masked = vault.pseudonymize(
+        `Authorization: Bearer sk_live_${"abcd1234efgh5678ijkl"}`,
+        "s1",
+      );
+      assert.equal(masked.vault_tokens_created, 1);
+      const vaultFile = path.join(p4Root, ".ctxguard", "vault", "s1.enc.json");
+      const vaultJson = JSON.parse(fs.readFileSync(vaultFile, "utf-8")) as {
+        v: number;
+        kdf: string;
+        salt: string;
+      };
+      assert.equal(vaultJson.v, 2);
+      assert.equal(vaultJson.kdf, "scrypt");
+      assert.ok(Buffer.from(vaultJson.salt, "base64").length >= 16);
+
+      // prepareShellExec never inlines raw secrets into command string
+      const prepared = vault.prepareShellExec("echo <<CTX_SECRET_1>>", "s1");
+      assert.equal(prepared.rehydrated_count, 1);
+      assert.equal(prepared.command.includes("sk_live_"), false);
+      assert.ok(prepared.env.CTXGUARD_SECRET_1?.startsWith("sk_live_"));
+
+      // Tampering vaults records diagnostic instead of silent swallow
+      const corruptVault = new SessionSecretVault(p4Root, "wrong-secret");
+      corruptVault.rehydrateForExec("echo <<CTX_SECRET_1>>", "s1");
+      assert.equal(corruptVault.diagnostics.length > 0, true);
+
+      // 2. Symlink / junction escape outside workspace is blocked by evaluatePathPolicy & resolveContainedRealPath
+      fs.writeFileSync(path.join(outsideDir, "secret.txt"), "top-secret", "utf-8");
+      const escapeLink = path.join(p4Root, "linked-out");
+      fs.symlinkSync(outsideDir, escapeLink, process.platform === "win32" ? "junction" : "dir");
+      const linkDecision = evaluatePathPolicy(p4Root, "linked-out/secret.txt", defaultPolicy());
+      assert.equal(linkDecision.allowed, false);
+      assert.equal(linkDecision.rule, "sandbox.symlink_escape");
+      assert.throws(() => resolveContainedRealPath(p4Root, "linked-out/secret.txt"));
+
+      // 3. ReDoS protection rejects nested quantifiers in regexReplaceAstScoped
+      const localEngine = new CtxGuardEngine(p4Root, true);
+      fs.writeFileSync(path.join(p4Root, "sample.ts"), "const x = 1;\n", "utf-8");
+      assert.throws(
+        () =>
+          regexReplaceAstScoped(p4Root, localEngine, {
+            pattern: "(a+)+$",
+            replacement: "x",
+          }),
+        /ReDoS protection/i,
+      );
+
+      // 4. CoW sandbox does NOT create writable node_modules junction and reports network_isolation_mode
+      fs.mkdirSync(path.join(p4Root, "node_modules", "fake-mod"), { recursive: true });
+      fs.writeFileSync(
+        path.join(p4Root, "node_modules", "fake-mod", "index.js"),
+        "module.exports = 'ok';\n",
+      );
+      const cowRes = await localEngine.runInCowSandbox(
+        `node -e "const fs=require('node:fs'); if (fs.existsSync('node_modules')) process.exit(3); console.log(require('fake-mod'));"`,
+        { allowNetwork: false },
+      );
+      assert.equal(cowRes.passed, true);
+      assert.ok(cowRes.compacted_output.includes("ok"));
+      assert.ok(
+        cowRes.network_isolation_mode === "os-namespace" ||
+          cowRes.network_isolation_mode === "env-proxy-best-effort",
+      );
+
+      // 5. Router surfaces malformed .mcp.json diagnostic
+      fs.writeFileSync(path.join(p4Root, ".mcp.json"), "{ invalid json", "utf-8");
+      const router = new McpMetaRouter(localEngine);
+      assert.equal(router.loadFromMcpJson(p4Root), 0);
+      assert.equal(router.diagnostics.length, 1);
+      localEngine.close();
+    } finally {
+      fs.rmSync(p4Root, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });

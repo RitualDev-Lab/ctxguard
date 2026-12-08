@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { WORKSPACE_SKIP_DIRS } from "../core/ignore-dirs.js";
 
 export interface IndexedSymbol {
   name: string;
@@ -75,17 +76,6 @@ const INDEXABLE_EXTS = new Set([
   ".go",
 ]);
 
-const SKIP_DIRS = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "target",
-  ".ctxguard",
-  ".next",
-  "__pycache__",
-  ".venv",
-]);
-
 function gitOutput(workspaceDir: string, args: string[]): string {
   try {
     return execFileSync("git", args, {
@@ -132,7 +122,7 @@ function walkSourceFiles(dir: string, root: string, out: string[] = []): string[
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) {
+      if (!WORKSPACE_SKIP_DIRS.has(entry.name)) {
         walkSourceFiles(path.join(dir, entry.name), root, out);
       }
       continue;

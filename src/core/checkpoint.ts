@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { WORKSPACE_SKIP_DIRS } from "./ignore-dirs.js";
 
 export interface CheckpointFileEntry {
   sha256: string;
@@ -45,17 +46,6 @@ export interface CheckpointRollbackResult {
   removed_added_files: string[];
 }
 
-const SKIP_DIRS = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "target",
-  ".ctxguard",
-  ".next",
-  "__pycache__",
-  ".venv",
-]);
-
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 
 function tryGit(workspaceDir: string, args: string[]): string | null {
@@ -77,7 +67,7 @@ function collectWorkspaceFiles(workspaceDir: string): string[] {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) {
+        if (!WORKSPACE_SKIP_DIRS.has(entry.name)) {
           walk(path.join(dir, entry.name));
         }
         continue;

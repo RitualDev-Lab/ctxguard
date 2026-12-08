@@ -86,16 +86,105 @@ export function defaultPolicy(): CtxGuardPolicy {
   };
 }
 
+function collectTomlAssignments(tomlRaw: string): Array<{ key: string; val: string }> {
+  const out: Array<{ key: string; val: string }> = [];
+  let current = "";
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let bracketDepth = 0;
+
+  const flush = () => {
+    const stmt = current.trim();
+    current = "";
+    if (!stmt || stmt.startsWith("[")) return;
+    const eqIdx = stmt.indexOf("=");
+    if (eqIdx === -1) return;
+    const key = stmt.slice(0, eqIdx).trim();
+    const val = stmt.slice(eqIdx + 1).trim();
+    if (key) out.push({ key, val });
+  };
+
+  for (let i = 0; i < tomlRaw.length; i += 1) {
+    const ch = tomlRaw[i];
+    if (inDouble) {
+      current += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inSingle) {
+      current += ch;
+      if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (ch === "#") {
+      while (i < tomlRaw.length && tomlRaw[i] !== "\n") {
+        i += 1;
+      }
+      if (bracketDepth === 0) flush();
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "[") bracketDepth += 1;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+
+    if (ch === "\n") {
+      if (bracketDepth === 0) flush();
+      else current += " ";
+      continue;
+    }
+    if (ch === "\r") continue;
+    current += ch;
+  }
+  flush();
+  return out;
+}
+
+function unquoteTomlString(raw: string): string {
+  const s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    let inner = "";
+    for (let i = 1; i < s.length - 1; i += 1) {
+      const ch = s[i];
+      if (ch === "\\" && i + 1 < s.length - 1) {
+        const next = s[i + 1];
+        i += 1;
+        if (next === "n") inner += "\n";
+        else if (next === "r") inner += "\r";
+        else if (next === "t") inner += "\t";
+        else inner += next;
+      } else {
+        inner += ch;
+      }
+    }
+    return inner;
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
 export function parsePolicyToml(tomlRaw: string): CtxGuardPolicy {
   const policy = defaultPolicy();
-  for (const rawLine of tomlRaw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith("[")) continue;
-    const eqIdx = line.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = line.slice(0, eqIdx).trim();
-    const val = line.slice(eqIdx + 1).trim();
-
+  for (const { key, val } of collectTomlAssignments(tomlRaw)) {
     switch (key) {
       case "redact_secrets":
         policy.redact_secrets = val === "true";
@@ -162,7 +251,7 @@ export function parsePolicyToml(tomlRaw: string): CtxGuardPolicy {
         break;
       }
       case "otel_endpoint": {
-        const cleaned = val.replace(/^['"]|['"]$/g, "");
+        const cleaned = unquoteTomlString(val);
         if (cleaned) policy.otel_endpoint = cleaned;
         break;
       }
@@ -180,11 +269,52 @@ export function parsePolicyToml(tomlRaw: string): CtxGuardPolicy {
 }
 
 function parseStringArray(raw: string): string[] {
-  return raw
-    .replace(/^\[|\]$/g, "")
-    .split(",")
-    .map((item) => item.trim().replace(/^['"]|['"]$/g, ""))
-    .filter(Boolean);
+  const trimmed = raw.trim();
+  const inner = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const items: string[] = [];
+  let token = "";
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+
+  const pushToken = () => {
+    const cleaned = unquoteTomlString(token);
+    token = "";
+    if (cleaned.length > 0) items.push(cleaned);
+  };
+
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (inDouble) {
+      token += ch;
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      token += ch;
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      token += ch;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      token += ch;
+      continue;
+    }
+    if (ch === ",") {
+      pushToken();
+      continue;
+    }
+    token += ch;
+  }
+  pushToken();
+  return items;
 }
 
 export function loadWorkspacePolicy(workspaceDir = process.cwd()): CtxGuardPolicy {
@@ -200,6 +330,47 @@ export function loadWorkspacePolicy(workspaceDir = process.cwd()): CtxGuardPolic
   return defaultPolicy();
 }
 
+function resolveRealPathOrAncestor(targetPath: string): string {
+  try {
+    fs.lstatSync(targetPath);
+    // Throws ENOENT for dangling symlinks so they cannot bypass boundary checks.
+    return fs.realpathSync(targetPath);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    try {
+      const lstat = fs.lstatSync(targetPath);
+      if (lstat.isSymbolicLink()) {
+        throw new Error(`Dangling symlink rejected outside sandbox check: ${targetPath}`);
+      }
+    } catch (innerErr: unknown) {
+      if ((innerErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw innerErr;
+      }
+    }
+    if (code && code !== "ENOENT") {
+      throw err;
+    }
+  }
+  const parent = path.dirname(targetPath);
+  if (parent === targetPath) return targetPath;
+  return path.join(resolveRealPathOrAncestor(parent), path.basename(targetPath));
+}
+
+/**
+ * Resolves `targetPath` relative to `workspaceDir` using canonical realpaths (`fs.realpathSync`),
+ * preventing symlink escapes and broken/dangling symlinks from escaping the workspace root.
+ */
+export function resolveContainedRealPath(workspaceDir: string, targetPath: string): string {
+  const realRoot = resolveRealPathOrAncestor(path.resolve(workspaceDir));
+  const candidate = path.resolve(realRoot, targetPath);
+  const realCandidate = resolveRealPathOrAncestor(candidate);
+  const rel = path.relative(realRoot, realCandidate);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Path '${targetPath}' escapes workspace boundary via '${realCandidate}'`);
+  }
+  return realCandidate;
+}
+
 export function evaluatePathPolicy(
   workspaceDir: string,
   targetPath: string,
@@ -207,15 +378,35 @@ export function evaluatePathPolicy(
 ): PolicyDecision {
   if (!policy.enforce_sandbox) return { allowed: true };
 
+  let normalizedReal = targetPath.replace(/\\/g, "/").toLowerCase();
   if (!policy.allow_external_paths) {
-    const root = path.resolve(workspaceDir);
-    const resolved = path.resolve(root, targetPath);
-    const rel = path.relative(root, resolved);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    const realRoot = resolveRealPathOrAncestor(path.resolve(workspaceDir));
+    const unresolved = path.resolve(realRoot, targetPath);
+    const lexicalRel = path.relative(realRoot, unresolved);
+    if (lexicalRel.startsWith("..") || path.isAbsolute(lexicalRel)) {
       return {
         allowed: false,
         rule: "sandbox.allow_external_paths=false",
         reason: `Path '${targetPath}' escapes workspace boundary`,
+      };
+    }
+
+    try {
+      const realTarget = resolveRealPathOrAncestor(unresolved);
+      const realRel = path.relative(realRoot, realTarget);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        return {
+          allowed: false,
+          rule: "sandbox.symlink_escape",
+          reason: `Symlink target '${targetPath}' resolves outside workspace boundary`,
+        };
+      }
+      normalizedReal = realRel.replace(/\\/g, "/").toLowerCase();
+    } catch (err: unknown) {
+      return {
+        allowed: false,
+        rule: "sandbox.symlink_escape",
+        reason: err instanceof Error ? err.message : `Invalid symlink target '${targetPath}'`,
       };
     }
   }
@@ -223,7 +414,7 @@ export function evaluatePathPolicy(
   const lower = targetPath.replace(/\\/g, "/").toLowerCase();
   for (const denied of policy.denied_paths) {
     const pat = denied.replace(/\*/g, "").toLowerCase();
-    if (pat && lower.includes(pat)) {
+    if (pat && (lower.includes(pat) || normalizedReal.includes(pat))) {
       return {
         allowed: false,
         rule: `sandbox.denied_paths:${denied}`,

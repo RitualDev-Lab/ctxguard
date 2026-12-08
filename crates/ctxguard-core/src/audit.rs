@@ -74,6 +74,19 @@ pub fn sign_entry(
     )
 }
 
+fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.is_empty() || ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sign_entry_with_source(
     secret: &[u8],
@@ -90,12 +103,51 @@ pub fn sign_entry_with_source(
     kept_tokens: usize,
     prev_hash: &str,
 ) -> AuditEntry {
+    sign_entry_with_metadata(
+        secret,
+        seq,
+        timestamp,
+        actor,
+        session_id,
+        source,
+        None,
+        action,
+        target,
+        decision,
+        redactions_count,
+        raw_tokens,
+        kept_tokens,
+        prev_hash,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_entry_with_metadata(
+    secret: &[u8],
+    seq: u64,
+    timestamp: &str,
+    actor: &str,
+    session_id: &str,
+    source: Option<&str>,
+    trace_id: Option<&str>,
+    action: &str,
+    target: &str,
+    decision: &str,
+    redactions_count: usize,
+    raw_tokens: usize,
+    kept_tokens: usize,
+    prev_hash: &str,
+) -> AuditEntry {
     let mut canonical = format!(
         "{seq}|{timestamp}|{actor}|{session_id}|{action}|{target}|{decision}|{redactions_count}|{raw_tokens}|{kept_tokens}|{prev_hash}"
     );
     if let Some(src) = source {
         canonical.push('|');
         canonical.push_str(src);
+    }
+    if let Some(tid) = trace_id {
+        canonical.push('|');
+        canonical.push_str(tid);
     }
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC takes any key length");
     mac.update(canonical.as_bytes());
@@ -107,7 +159,7 @@ pub fn sign_entry_with_source(
         actor: actor.to_string(),
         session_id: session_id.to_string(),
         source: source.map(|s| s.to_string()),
-        trace_id: None,
+        trace_id: trace_id.map(|t| t.to_string()),
         action: action.to_string(),
         target: target.to_string(),
         decision: decision.to_string(),
@@ -139,13 +191,14 @@ pub fn verify_chain(secret: &[u8], entries: &[AuditEntry]) -> AuditVerifyResult 
                 reason: Some("prev_hash chain broken".to_string()),
             };
         }
-        let recomputed = sign_entry_with_source(
+        let recomputed = sign_entry_with_metadata(
             secret,
             entry.seq,
             &entry.timestamp,
             &entry.actor,
             &entry.session_id,
             entry.source.as_deref(),
+            entry.trace_id.as_deref(),
             &entry.action,
             &entry.target,
             &entry.decision,
@@ -154,7 +207,7 @@ pub fn verify_chain(secret: &[u8], entries: &[AuditEntry]) -> AuditVerifyResult 
             entry.kept_tokens,
             &entry.prev_hash,
         );
-        if recomputed.entry_hmac != entry.entry_hmac {
+        if !constant_time_eq_str(&recomputed.entry_hmac, &entry.entry_hmac) {
             return AuditVerifyResult {
                 valid: false,
                 total_entries: entries.len(),

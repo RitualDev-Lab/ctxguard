@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parsePolicyToml } from "./policy.js";
+import { resolveInstallSecret, timingSafeEqualHex } from "./secret.js";
 
 export interface SignedPolicyBundle {
   version: number;
@@ -13,8 +14,6 @@ export interface SignedPolicyBundle {
   sha256: string;
   hmac_signature: string;
 }
-
-const DEFAULT_BUNDLE_SECRET = "ctxguard-local-dev-hmac-key";
 
 function canonicalBundleInput(
   version: number,
@@ -28,7 +27,7 @@ function canonicalBundleInput(
 export function signPolicyBundle(
   policyToml: string,
   org = "ritualdev-lab",
-  secret = process.env.CTXGUARD_POLICY_SECRET ?? DEFAULT_BUNDLE_SECRET,
+  secret = resolveInstallSecret("CTXGUARD_POLICY_SECRET", "policy-bundle"),
   scope?: { team?: string; scim_group?: string },
 ): SignedPolicyBundle {
   const version = 1;
@@ -52,7 +51,7 @@ export function signPolicyBundle(
 
 export function verifyPolicyBundle(
   bundle: SignedPolicyBundle,
-  secret = process.env.CTXGUARD_POLICY_SECRET ?? DEFAULT_BUNDLE_SECRET,
+  secret = resolveInstallSecret("CTXGUARD_POLICY_SECRET", "policy-bundle"),
 ): { valid: boolean; reason?: string } {
   const actualSha = crypto.createHash("sha256").update(bundle.policy_toml, "utf-8").digest("hex");
   if (actualSha !== bundle.sha256) {
@@ -62,7 +61,7 @@ export function verifyPolicyBundle(
     .createHmac("sha256", secret)
     .update(canonicalBundleInput(bundle.version, bundle.org, bundle.issued_at, bundle.sha256))
     .digest("hex");
-  if (bundle.hmac_signature !== expectedSig) {
+  if (!timingSafeEqualHex(expectedSig, bundle.hmac_signature)) {
     return { valid: false, reason: "Policy bundle HMAC signature verification failed" };
   }
   return { valid: true };

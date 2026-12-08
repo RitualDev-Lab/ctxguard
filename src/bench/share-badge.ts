@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveInstallSecret, timingSafeEqualHex } from "../security/secret.js";
 import type { BenchmarkReport } from "./runner.js";
 
 export interface SignedBenchmarkCard {
@@ -20,8 +21,6 @@ export interface SignedBenchmarkCard {
   payload_sha256: string;
   hmac_signature: string;
 }
-
-const DEFAULT_SHARE_SECRET = "ctxguard-benchmark-leaderboard-v1";
 
 function sanitizeRepoLabel(label?: string): string {
   const clean = (label ?? "anonymous-workspace").replace(/[^A-Za-z0-9_./-]/g, "").slice(0, 64);
@@ -64,7 +63,7 @@ export function createSignedBenchmarkCard(
 
   const payloadJson = canonicalMetricsPayload(core);
   const payload_sha256 = crypto.createHash("sha256").update(payloadJson, "utf-8").digest("hex");
-  const secret = options.secret ?? process.env.CTXGUARD_SHARE_SECRET ?? DEFAULT_SHARE_SECRET;
+  const secret = options.secret ?? resolveInstallSecret("CTXGUARD_SHARE_SECRET", "share-badge");
   const hmac_signature = crypto
     .createHmac("sha256", secret)
     .update(`${payload_sha256}|${core.repo_label}|${core.issued_at}`)
@@ -82,7 +81,7 @@ export function createSignedBenchmarkCard(
  */
 export function verifySignedBenchmarkCard(
   card: SignedBenchmarkCard,
-  secret = process.env.CTXGUARD_SHARE_SECRET ?? DEFAULT_SHARE_SECRET,
+  secret = resolveInstallSecret("CTXGUARD_SHARE_SECRET", "share-badge"),
 ): { valid: boolean; reason?: string } {
   const { payload_sha256, hmac_signature, ...core } = card;
   const recomputedSha = crypto
@@ -96,7 +95,7 @@ export function verifySignedBenchmarkCard(
     .createHmac("sha256", secret)
     .update(`${payload_sha256}|${core.repo_label}|${core.issued_at}`)
     .digest("hex");
-  if (expectedMac !== hmac_signature) {
+  if (!timingSafeEqualHex(expectedMac, hmac_signature)) {
     return { valid: false, reason: "Benchmark card HMAC signature invalid" };
   }
   return { valid: true };

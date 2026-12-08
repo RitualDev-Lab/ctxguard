@@ -1,6 +1,6 @@
 {
   "name": "@ritualdev-lab/ctxguard-linux-x64",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Prebuilt Linux x86_64 native binaries (ctxguard-core & ctxguard-proxy) for @ritualdev-lab/ctxguard",
   "os": ["linux"],
   "cpu": ["x64"],

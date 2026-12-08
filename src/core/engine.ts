@@ -79,8 +79,13 @@ export function findNativeBinary(
     try {
       const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
       candidates.push(path.join(path.dirname(pkgJsonPath), "bin", exe));
-    } catch {
-      // Optional platform package not installed locally.
+    } catch (err: unknown) {
+      if (
+        (err as NodeJS.ErrnoException)?.code !== "MODULE_NOT_FOUND" &&
+        process.env.CTXGUARD_DEBUG === "1"
+      ) {
+        process.stderr.write(`[ctxguard:engine] native package probe warning: ${String(err)}\n`);
+      }
     }
   }
 
@@ -111,7 +116,18 @@ class RustRpcWorker {
   private reqId = 1;
   private readonly pending = new Map<number, PendingCall>();
 
-  constructor(private readonly binPath: string) {}
+  constructor(
+    private readonly binPath: string,
+    private readonly onDiagnostic?: (message: string) => void,
+  ) {}
+
+  private rejectAllPending(reason: string): void {
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+      this.pending.delete(id);
+    }
+  }
 
   private ensureStarted(): WorkerProc {
     if (this.proc && !this.proc.killed) {
@@ -120,6 +136,16 @@ class RustRpcWorker {
 
     const child = spawn(this.binPath, [], {
       stdio: ["pipe", "pipe", "ignore"],
+    });
+
+    child.on("error", (err) => {
+      this.rejectAllPending(`ctxguard-core spawn error: ${err.message}`);
+      this.proc = null;
+    });
+
+    child.stdin.on("error", (err) => {
+      this.rejectAllPending(`ctxguard-core stdin error: ${err.message}`);
+      this.proc = null;
     });
 
     const rl = readline.createInterface({
@@ -149,17 +175,16 @@ class RustRpcWorker {
         } else {
           entry.reject(new Error(msg.error ?? "ctxguard-core error"));
         }
-      } catch {
-        // Ignore non-JSON lines cleanly.
+      } catch (err: unknown) {
+        this.onDiagnostic?.(
+          `Ignored non-JSON stdout line from ctxguard-core: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     });
 
     child.on("exit", () => {
-      for (const [id, entry] of this.pending.entries()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error("ctxguard-core worker exited"));
-        this.pending.delete(id);
-      }
+      rl.close();
+      this.rejectAllPending("ctxguard-core worker exited");
       this.proc = null;
     });
 
@@ -175,6 +200,9 @@ class RustRpcWorker {
 
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        // Recycle wedged worker so subsequent RPC calls spawn a fresh process.
+        this.close();
+        this.rejectAllPending("ctxguard-core RPC timeout (worker recycled)");
         reject(new Error("ctxguard-core RPC timeout"));
       }, timeoutMs);
 
@@ -183,15 +211,21 @@ class RustRpcWorker {
         reject,
         timer,
       });
-      child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+      try {
+        child.stdin.write(`${JSON.stringify({ id, ...payload })}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   close(): void {
     if (this.proc && !this.proc.killed) {
       this.proc.kill();
-      this.proc = null;
     }
+    this.proc = null;
   }
 }
 
@@ -206,6 +240,7 @@ export class CtxGuardEngine {
   public readonly audit: HmacAuditLedger;
   public readonly circuit: SessionCircuitBreaker;
   public readonly vault: SessionSecretVault;
+  public readonly diagnostics: string[] = [];
   public policy: CtxGuardPolicy;
 
   constructor(
@@ -213,12 +248,22 @@ export class CtxGuardEngine {
     disableRust = false,
   ) {
     const bin = disableRust ? null : findRustCoreBinary(workspaceDir);
-    this.worker = bin ? new RustRpcWorker(bin) : null;
+    this.worker = bin ? new RustRpcWorker(bin, (msg) => this.recordDiagnostic(msg)) : null;
     this.metrics = new SavingsMetricsStore(workspaceDir);
     this.audit = new HmacAuditLedger(workspaceDir);
     this.circuit = new SessionCircuitBreaker(workspaceDir);
     this.vault = new SessionSecretVault(workspaceDir);
     this.policy = loadWorkspacePolicy(workspaceDir);
+  }
+
+  private recordDiagnostic(message: string): void {
+    this.diagnostics.push(message);
+    if (this.diagnostics.length > 50) {
+      this.diagnostics.shift();
+    }
+    if (process.env.CTXGUARD_DEBUG === "1") {
+      process.stderr.write(`[ctxguard:engine] ${message}\n`);
+    }
   }
 
   get rootDir(): string {
@@ -265,8 +310,10 @@ export class CtxGuardEngine {
           target,
           workspace: this.workspaceDir,
         });
-      } catch {
-        // Fallback to TypeScript evaluator cleanly.
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `Rust checkPolicy RPC fallback (${kind}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     if (kind === "command") return this.checkCommandPolicy(target);
@@ -282,8 +329,10 @@ export class CtxGuardEngine {
           entries,
           secret: secret ?? null,
         });
-      } catch {
-        // Fallback to local verifier cleanly.
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `Rust verifyAudit RPC fallback: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     return this.audit.verify();
@@ -341,7 +390,10 @@ export class CtxGuardEngine {
           turn: options.turn ?? null,
           adaptive_budget: useAdaptive,
         });
-      } catch {
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `Rust readFile RPC fallback (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
+        );
         result = this.fallback.readFile(filePath, content, {
           ...options,
           adaptiveBudget: useAdaptive,
@@ -380,7 +432,10 @@ export class CtxGuardEngine {
           turn: turn ?? null,
           adaptive_budget: useAdaptive,
         });
-      } catch {
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `Rust compactLog RPC fallback: ${err instanceof Error ? err.message : String(err)}`,
+        );
         result = this.fallback.compactLog(raw, maxTokens, {
           sessionId,
           turn,
@@ -423,7 +478,10 @@ export class CtxGuardEngine {
           turn: turn ?? null,
           adaptive_budget: useAdaptive,
         });
-      } catch {
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `Rust foldJson RPC fallback: ${err instanceof Error ? err.message : String(err)}`,
+        );
         result = this.fallback.foldJson(raw, maxTokens, {
           sessionId,
           turn,
@@ -495,8 +553,10 @@ export class CtxGuardEngine {
           options.turn,
           options.adaptiveBudget,
         );
-      } catch {
-        // Fall through to log compaction.
+      } catch (err: unknown) {
+        this.recordDiagnostic(
+          `compactAuto JSON heuristic skipped non-JSON payload: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     return this.compactLog(
