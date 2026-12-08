@@ -248,8 +248,8 @@ fn body_child_for_node<'a>(node: Node<'a>, lang: AstLanguage) -> Option<Node<'a>
 
 fn find_first_child_kind<'a>(node: Node<'a>, target_kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
-    node.children(&mut cursor)
-        .find(|c| c.kind() == target_kind)
+    let found = node.children(&mut cursor).find(|c| c.kind() == target_kind);
+    found
 }
 
 fn collect_folds(
