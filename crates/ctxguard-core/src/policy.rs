@@ -179,7 +179,7 @@ fn collect_toml_assignments(toml_raw: &str) -> Vec<(String, String)> {
 
 fn unquote_toml_string(raw: &str) -> String {
     let s = raw.trim();
-    if s.starts_with('"') && s.endsWith('"') && s.len() >= 2 {
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
         let mut inner = String::new();
         let mut chars = s[1..s.len() - 1].chars();
         while let Some(ch) = chars.next() {
