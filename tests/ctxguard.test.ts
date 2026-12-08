@@ -8,6 +8,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { evaluateCiGate } from "../src/action/gate.js";
 import { buildSampleSessionTurns, runReplayBenchmark } from "../src/bench/runner.js";
+import { CheckpointManager } from "../src/core/checkpoint.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
 import { runDoctor } from "../src/doctor/checks.js";
 import { createHandoffCapsule, verifyHandoffCapsule } from "../src/handoff/capsule.js";
@@ -19,6 +20,7 @@ import {
   shouldWrapBashCommand,
 } from "../src/hooks/claude.js";
 import { PersistentSemanticIndex } from "../src/index/semantic-index.js";
+import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "../src/mcp/refactor.js";
 import { McpMetaRouter } from "../src/mcp/router.js";
 import { alignPromptPayload, startLlmProxy } from "../src/proxy/llm-proxy.js";
 import { pickStickyUpstream, resolveCacheAwareRoute } from "../src/proxy/router.js";
@@ -1136,5 +1138,165 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.equal(fs.existsSync(".github/workflows/publish-npm.yml"), true);
     assert.equal(fs.existsSync(".github/workflows/publish-pypi.yml"), true);
     assert.equal(fs.existsSync(".github/workflows/publish-registries.yml"), true);
+  });
+
+  it("predicts speculative pre-fetch candidates, error-trace culprits, and shortest dependency paths", async () => {
+    const pDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-prefetch-"));
+    try {
+      fs.mkdirSync(path.join(pDir, "src"), { recursive: true });
+      fs.writeFileSync(
+        path.join(pDir, "src", "db.ts"),
+        "export function querySession(id: string) {\n  return { id, ok: true };\n}\n",
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(pDir, "src", "auth.ts"),
+        'import { querySession } from "./db.js";\nexport function verifyToken(tok: string) {\n  return querySession(tok);\n}\n',
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(pDir, "src", "api.ts"),
+        'import { verifyToken } from "./auth.js";\nexport function handleLogin() {\n  return verifyToken("abc");\n}\n',
+        "utf-8",
+      );
+
+      const idx = new PersistentSemanticIndex(pDir);
+      const related = await idx.predictRelatedFiles("src/auth.ts", 3);
+      const relatedFiles = related.map((r) => r.file);
+      assert.equal(relatedFiles.includes("src/db.ts"), true);
+      assert.equal(relatedFiles.includes("src/api.ts"), true);
+
+      const traceHits = await idx.predictRelatedFilesForTrace(
+        "TypeError: Cannot read properties of undefined\n  at verifyToken (src/auth.ts:3:10)",
+        2,
+      );
+      assert.equal(traceHits[0]?.file, "src/auth.ts");
+
+      const depPath = await idx.findDependencyPath("handleLogin", "querySession");
+      assert.equal(depPath.found, true);
+      assert.equal(depPath.hops, 2);
+      assert.deepEqual(
+        depPath.chain.map((n) => n.symbol),
+        ["handleLogin", "verifyToken", "querySession"],
+      );
+    } finally {
+      fs.rmSync(pDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs AST-scoped rename and regex refactors skipping comments and string literals", () => {
+    const rDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-refactor-"));
+    const localEngine = new CtxGuardEngine(rDir);
+    try {
+      fs.mkdirSync(path.join(rDir, "src"), { recursive: true });
+      fs.writeFileSync(
+        path.join(rDir, "src", "auth.ts"),
+        [
+          "// verifyToken should stay untouched inside comments",
+          'const label = "verifyToken inside string stays untouched";',
+          "export function verifyToken(raw: string) {",
+          "  logInfo(raw);",
+          "  return raw.length > 0;",
+          "}",
+        ].join("\n"),
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(rDir, "src", "caller.ts"),
+        'import { verifyToken } from "./auth.js";\nexport const ok = verifyToken("abc");\n',
+        "utf-8",
+      );
+
+      const dry = renameSymbolAcrossWorkspace(rDir, localEngine, {
+        oldName: "verifyToken",
+        newName: "validateJwt",
+        dryRun: true,
+      });
+      assert.equal(dry.dry_run, true);
+      assert.equal(dry.total_replacements, 3);
+      assert.equal(
+        fs.readFileSync(path.join(rDir, "src", "auth.ts"), "utf-8").includes("verifyToken(raw"),
+        true,
+      );
+
+      const applied = renameSymbolAcrossWorkspace(rDir, localEngine, {
+        oldName: "verifyToken",
+        newName: "validateJwt",
+      });
+      assert.equal(applied.total_replacements, 3);
+      const updatedAuth = fs.readFileSync(path.join(rDir, "src", "auth.ts"), "utf-8");
+      assert.equal(updatedAuth.includes("// verifyToken should stay untouched"), true);
+      assert.equal(updatedAuth.includes('"verifyToken inside string stays untouched"'), true);
+      assert.equal(updatedAuth.includes("export function validateJwt(raw: string)"), true);
+      const updatedCaller = fs.readFileSync(path.join(rDir, "src", "caller.ts"), "utf-8");
+      assert.equal(updatedCaller.includes("import { validateJwt }"), true);
+      assert.equal(updatedCaller.includes('validateJwt("abc")'), true);
+
+      const regexRes = regexReplaceAstScoped(rDir, localEngine, {
+        pattern: "logInfo\\(([^)]+)\\)",
+        replacement: "auditTrace($1)",
+      });
+      assert.equal(regexRes.total_replacements, 1);
+      assert.equal(
+        fs.readFileSync(path.join(rDir, "src", "auth.ts"), "utf-8").includes("auditTrace(raw)"),
+        true,
+      );
+    } finally {
+      localEngine.close();
+      fs.rmSync(rDir, { recursive: true, force: true });
+    }
+  });
+
+  it("captures Plan-and-Verify checkpoints, summarizes diffs on failure hooks, and rolls back cleanly", async () => {
+    const cDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-ckpt-"));
+    const localEngine = new CtxGuardEngine(cDir);
+    try {
+      fs.mkdirSync(path.join(cDir, "src"), { recursive: true });
+      const origContent = "export function add(a: number, b: number) {\n  return a + b;\n}\n";
+      fs.writeFileSync(path.join(cDir, "src", "math.ts"), origContent, "utf-8");
+
+      const mgr = new CheckpointManager(cDir);
+      const snap = mgr.create("before-risky-edit", "s-ckpt");
+      assert.equal(snap.file_count >= 1, true);
+
+      // Simulate trial multi-file edits + newly added failing file
+      fs.writeFileSync(
+        path.join(cDir, "src", "math.ts"),
+        "export function add(a: number, b: number) {\n  return a - b; // broken\n}\n",
+        "utf-8",
+      );
+      fs.writeFileSync(path.join(cDir, "src", "scratch.ts"), "export const tmp = 1;\n", "utf-8");
+
+      const diff = mgr.diff(snap.id);
+      assert.ok(diff);
+      assert.equal(diff.has_changes, true);
+      assert.equal(diff.modified_count, 1);
+      assert.equal(diff.added_count, 1);
+      assert.equal(diff.summary_markdown.includes("src/math.ts"), true);
+
+      // PostToolUse Bash failure hook appends checkpoint diff summary + rollback hint
+      const failLog = `${Array.from({ length: 80 }, (_, i) => `✔ pass ${i}`).join("\n")}\nFAIL src/math.test.ts: AssertionError expected 4 got 0`;
+      const hookOut = await processClaudeHook(
+        {
+          hook_event_name: "PostToolUse",
+          session_id: "s-ckpt",
+          tool_name: "Bash",
+          tool_response: failLog,
+        },
+        localEngine,
+      );
+      const ctxText = hookOut.hookSpecificOutput?.additionalContext ?? "";
+      assert.equal(ctxText.includes("ctxguard checkpoint"), true);
+      assert.equal(ctxText.includes("ctx_checkpoint"), true);
+
+      const rb = mgr.rollback(snap.id);
+      assert.equal(rb.restored_files.includes("src/math.ts"), true);
+      assert.equal(rb.removed_added_files.includes("src/scratch.ts"), true);
+      assert.equal(fs.readFileSync(path.join(cDir, "src", "math.ts"), "utf-8"), origContent);
+      assert.equal(fs.existsSync(path.join(cDir, "src", "scratch.ts")), false);
+    } finally {
+      localEngine.close();
+      fs.rmSync(cDir, { recursive: true, force: true });
+    }
   });
 });

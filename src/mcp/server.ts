@@ -4,9 +4,11 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { CheckpointManager } from "../core/checkpoint.js";
 import { CtxGuardEngine } from "../core/engine.js";
 import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
-import { PersistentSemanticIndex } from "../index/semantic-index.js";
+import { PersistentSemanticIndex, type PrefetchCandidate } from "../index/semantic-index.js";
+import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "./refactor.js";
 import { McpMetaRouter } from "./router.js";
 
 function resolveSafePath(workspaceDir: string, targetPath: string): string {
@@ -32,6 +34,7 @@ export function createCtxGuardMcpServer(
 } {
   const engine = new CtxGuardEngine(workspaceDir);
   const semanticIndex = new PersistentSemanticIndex(workspaceDir);
+  const checkpoints = new CheckpointManager(workspaceDir);
   const router = customRouter ?? new McpMetaRouter(engine);
   if (!customRouter) {
     router.loadFromMcpJson(workspaceDir);
@@ -41,6 +44,33 @@ export function createCtxGuardMcpServer(
     version: "0.1.0",
   });
 
+  async function buildSpeculativePrefetchSection(
+    candidates: PrefetchCandidate[],
+    sessionId: string,
+    perFileBudget = 450,
+  ): Promise<string> {
+    if (candidates.length === 0) return "";
+    const parts: string[] = [];
+    for (const cand of candidates) {
+      if (!engine.checkPathPolicy(cand.file).allowed) continue;
+      const abs = resolveSafePath(workspaceDir, cand.file);
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const raw = fs.readFileSync(abs, "utf-8");
+      const digest = await engine.readFile(
+        cand.file,
+        raw,
+        { sessionId, maxTokens: perFileBudget },
+        `mcp:prefetch:${cand.file}`,
+      );
+      if (digest.output.trim().length > 0) {
+        parts.push(`--- ${cand.file} (${cand.reason}) [${digest.mode}] ---\n${digest.output}`);
+      }
+    }
+    return parts.length > 0
+      ? `\n\n[ctxguard speculative prefetch (${parts.length} related skeletons)]\n${parts.join("\n\n")}`
+      : "";
+  }
+
   server.tool(
     "ctx_read_file",
     "Read a source/config file with Tree-sitter AST skeletons, SHA-256 session diff caching, and token budgeting to prevent cache-read bloat.",
@@ -49,8 +79,12 @@ export function createCtxGuardMcpServer(
       session_id: z.string().optional().describe("Session identifier for diff caching"),
       max_tokens: z.number().int().positive().optional().describe("Optional max token cap"),
       full: z.boolean().optional().describe("Return full raw content instead of AST skeleton"),
+      prefetch: z
+        .boolean()
+        .optional()
+        .describe("Speculatively bundle top 2 related caller/dependency skeletons (default: true)"),
     },
-    async ({ path: reqPath, session_id, max_tokens, full }) => {
+    async ({ path: reqPath, session_id, max_tokens, full, prefetch }) => {
       const policyDecision = engine.checkPathPolicy(reqPath);
       if (!policyDecision.allowed) {
         engine.recordAudit({
@@ -86,11 +120,16 @@ export function createCtxGuardMcpServer(
         raw_tokens: res.raw_tokens,
         kept_tokens: res.kept_tokens,
       });
+      let prefetchBlock = "";
+      if ((prefetch ?? true) && !full && res.mode === "ast_skeleton") {
+        const candidates = await semanticIndex.predictRelatedFiles(reqPath, 2);
+        prefetchBlock = await buildSpeculativePrefetchSection(candidates, session_id ?? "mcp", 450);
+      }
       return {
         content: [
           {
             type: "text",
-            text: `${res.output}\n\n[ctxguard mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%) redacted=${res.redactions_count ?? 0}]`,
+            text: `${res.output}${prefetchBlock}\n\n[ctxguard mode=${res.mode} raw=${res.raw_tokens} kept=${res.kept_tokens} saved=${res.saved_tokens} (${res.reduction_pct}%) redacted=${res.redactions_count ?? 0}]`,
           },
         ],
       };
@@ -270,7 +309,16 @@ export function createCtxGuardMcpServer(
       const escalationNote = outcomeCheck.tripped
         ? `\n[ctxguard circuit-breaker warning] ${outcomeCheck.reason}`
         : "";
-      const text = `exit_code=${execResult.code}\n${compacted.output}${escalationNote}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%) redacted=${compacted.redactions_count ?? 0}]`;
+      let failureAssist = "";
+      if (execResult.code !== 0) {
+        const traceHits = await semanticIndex.predictRelatedFilesForTrace(combined, 2);
+        failureAssist += await buildSpeculativePrefetchSection(traceHits, sid, 400);
+        const ckptDiff = checkpoints.diff();
+        if (ckptDiff?.has_changes) {
+          failureAssist += `\n\n${ckptDiff.summary_markdown}\nRollback hint: invoke ctx_checkpoint(action="rollback") to revert trial edits.`;
+        }
+      }
+      const text = `exit_code=${execResult.code}\n${compacted.output}${escalationNote}${failureAssist}\n\n[ctxguard mode=${compacted.mode} raw=${compacted.raw_tokens} kept=${compacted.kept_tokens} saved=${compacted.saved_tokens} (${compacted.reduction_pct}%) redacted=${compacted.redactions_count ?? 0}]`;
 
       return {
         content: [{ type: "text", text }],
@@ -447,6 +495,118 @@ export function createCtxGuardMcpServer(
         content: [{ type: "text", text: res.output }],
         isError: !res.ok,
       };
+    },
+  );
+
+  server.tool(
+    "ctx_rename_symbol",
+    "Deterministic AST-scoped symbol rename across workspace files (skips comments and string literals).",
+    {
+      old_name: z.string().describe("Existing symbol identifier to rename"),
+      new_name: z.string().describe("Replacement symbol identifier"),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional explicit subset of relative file paths"),
+      include_strings: z
+        .boolean()
+        .optional()
+        .describe("Also rename inside string literals (default: false)"),
+      dry_run: z.boolean().optional().describe("Preview changes without writing files"),
+    },
+    async ({ old_name, new_name, files, include_strings, dry_run }) => {
+      const res = renameSymbolAcrossWorkspace(workspaceDir, engine, {
+        oldName: old_name,
+        newName: new_name,
+        files,
+        includeStrings: include_strings,
+        dryRun: dry_run,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_regex_replace_ast",
+    "Deterministic regex search-and-replace scoped strictly to code tokens (skips comments and strings by default).",
+    {
+      pattern: z.string().describe("Regular expression pattern"),
+      replacement: z.string().describe("Replacement string (supports $1, $& backreferences)"),
+      flags: z.string().optional().describe("Optional regex flags (default: g)"),
+      files: z
+        .array(z.string())
+        .optional()
+        .describe("Optional explicit subset of relative file paths"),
+      include_strings: z
+        .boolean()
+        .optional()
+        .describe("Also transform string literals (default: false)"),
+      dry_run: z.boolean().optional().describe("Preview changes without writing files"),
+    },
+    async ({ pattern, replacement, flags, files, include_strings, dry_run }) => {
+      const res = regexReplaceAstScoped(workspaceDir, engine, {
+        pattern,
+        replacement,
+        flags,
+        files,
+        includeStrings: include_strings,
+        dryRun: dry_run,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_dependency_path",
+    "Find shortest import/call chain between two symbols or source files using the Semantic Repo Index.",
+    {
+      from: z.string().describe("Origin symbol name or file path"),
+      to: z.string().describe("Target symbol name or file path"),
+    },
+    async ({ from, to }) => {
+      const res = await semanticIndex.findDependencyPath(from, to);
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    "ctx_checkpoint",
+    "Plan-and-Verify git/workspace checkpoints: snapshot before multi-file edits, inspect semantic diffs, list checkpoints, or rollback cleanly.",
+    {
+      action: z.enum(["create", "diff", "rollback", "list"]).describe("Checkpoint operation"),
+      label: z.string().optional().describe("Human-readable label when creating a checkpoint"),
+      checkpoint_id: z.string().optional().describe("Specific checkpoint ID (defaults to latest)"),
+      session_id: z.string().optional().describe("Session identifier"),
+    },
+    async ({ action, label, checkpoint_id, session_id }) => {
+      if (action === "create") {
+        const meta = checkpoints.create(label ?? "mcp-checkpoint", session_id ?? "mcp");
+        return { content: [{ type: "text", text: JSON.stringify(meta, null, 2) }] };
+      }
+      if (action === "list") {
+        return { content: [{ type: "text", text: JSON.stringify(checkpoints.list(), null, 2) }] };
+      }
+      if (action === "diff") {
+        const d = checkpoints.diff(checkpoint_id);
+        return {
+          content: [
+            {
+              type: "text",
+              text: d
+                ? `${d.summary_markdown}\n\n${JSON.stringify(d, null, 2)}`
+                : "No checkpoints recorded.",
+            },
+          ],
+        };
+      }
+      const res = checkpoints.rollback(checkpoint_id);
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     },
   );
 

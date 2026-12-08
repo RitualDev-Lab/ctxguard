@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CheckpointManager } from "../core/checkpoint.js";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
 import {
@@ -158,6 +159,18 @@ export async function processClaudeHook(
     return {};
   }
 
+  if (
+    eventName === "PreToolUse" &&
+    (toolName === "Edit" || toolName === "MultiEdit" || toolName === "Write")
+  ) {
+    const ckpt = new CheckpointManager(engine.rootDir);
+    const activeDiff = ckpt.diff();
+    if (!activeDiff) {
+      ckpt.create(`auto-${toolName.toLowerCase()}`, payload.session_id ?? "claude-hook");
+    }
+    return {};
+  }
+
   if (eventName === "PreToolUse" && toolName === "Task") {
     const goal =
       typeof input.prompt === "string"
@@ -185,13 +198,30 @@ export async function processClaudeHook(
         ? payload.tool_response
         : JSON.stringify(payload.tool_response ?? "");
 
-    if (toolName === "Bash" && rawText.length > 1200) {
-      const res = await engine.compactLog(rawText, 1200, "hook:post:bash");
-      if (res.saved_tokens > 0) {
+    if (toolName === "Bash") {
+      const hasFailure = /\b(fail|failed|error|exception|assertionerror)\b/i.test(rawText);
+      const ckptDiff = hasFailure ? new CheckpointManager(engine.rootDir).diff() : null;
+      const extraDiff = ckptDiff?.has_changes
+        ? `\n\n${ckptDiff.summary_markdown}\nRollback hint: use ctx_checkpoint(action="rollback") or 'ctxguard checkpoint rollback'.`
+        : "";
+
+      if (rawText.length > 1200) {
+        const res = await engine.compactLog(rawText, 1200, "hook:post:bash");
+        if (res.saved_tokens > 0) {
+          return {
+            hookSpecificOutput: {
+              hookEventName: "PostToolUse",
+              additionalContext: `[ctxguard compressed shell summary: ${res.raw_tokens} -> ${res.kept_tokens} tokens (${res.reduction_pct}% saved)]\n${res.output}${extraDiff}`,
+            },
+          };
+        }
+      }
+
+      if (extraDiff) {
         return {
           hookSpecificOutput: {
             hookEventName: "PostToolUse",
-            additionalContext: `[ctxguard compressed shell summary: ${res.raw_tokens} -> ${res.kept_tokens} tokens (${res.reduction_pct}% saved)]\n${res.output}`,
+            additionalContext: extraDiff.trim(),
           },
         };
       }
