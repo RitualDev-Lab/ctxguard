@@ -23,10 +23,10 @@ jobs:
       - name: Build & Package vscode-ctxguard (.vsix)
         working-directory: vscode-extension
         run: |
-          npm install --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run typecheck
           npm run build
-          npx --yes @vscode/vsce package --out vscode-ctxguard.vsix
+          npx --yes @vscode/vsce@4.1.1 package --out vscode-ctxguard.vsix
 
       - name: Publish to VS Code Marketplace
         working-directory: vscode-extension
@@ -37,7 +37,7 @@ jobs:
             echo "VSCE_PAT not configured; skipping VS Code Marketplace publish."
             exit 0
           fi
-          npx --yes @vscode/vsce publish -p "${VSCE_PAT}" --packagePath vscode-ctxguard.vsix
+          npx --yes @vscode/vsce@4.1.1 publish -p "${VSCE_PAT}" --packagePath vscode-ctxguard.vsix
 
       - name: Publish to Open VSX Registry
         working-directory: vscode-extension
@@ -48,7 +48,7 @@ jobs:
             echo "OVSX_PAT not configured; skipping Open VSX publish."
             exit 0
           fi
-          npx --yes ovsx publish vscode-ctxguard.vsix -p "${OVSX_PAT}"
+          npx --yes ovsx@1.4.0 publish vscode-ctxguard.vsix -p "${OVSX_PAT}"
 
       - name: Attach .vsix to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -74,6 +74,22 @@ jobs:
             assert.equal(srv.packages[0].identifier, pkg.name);
             console.log("Verified server.json:", srv.name, srv.version);
           '
+
+      - name: Wait for npm package propagation
+        if: github.event_name == 'release'
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          for i in $(seq 1 24); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://registry.npmjs.org/@ritualdev-lab/ctxguard/${VER}")
+            if [ "${STATUS}" = "200" ]; then
+              echo "@ritualdev-lab/ctxguard@${VER} is live on npm."
+              exit 0
+            fi
+            echo "Attempt ${i}/24: @ritualdev-lab/ctxguard@${VER} returned HTTP ${STATUS}; waiting 15s..."
+            sleep 15
+          done
+          echo "Timed out waiting for @ritualdev-lab/ctxguard@${VER} on npm."
+          exit 1
 
       - name: Publish to Official MCP Registry via GitHub OIDC
         if: github.event_name == 'release'
