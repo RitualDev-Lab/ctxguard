@@ -74,8 +74,14 @@ export function sliceSemanticGitDiff(raw: string, workspaceDir?: string): string
 
   for (const blk of blocks) {
     const header = blk[0] ?? "";
-    const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(header);
-    const relPath = match ? match[2] : "";
+    const diffPrefix = "diff --git a/";
+    let relPath = "";
+    if (header.startsWith(diffPrefix)) {
+      const bIdx = header.indexOf(" b/", diffPrefix.length + 1);
+      if (bIdx !== -1 && bIdx + 3 < header.length) {
+        relPath = header.slice(bIdx + 3);
+      }
+    }
 
     if (relPath && isCollapsedArtifact(relPath)) {
       lockfilesCollapsed += 1;

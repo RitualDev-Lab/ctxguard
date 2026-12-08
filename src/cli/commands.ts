@@ -588,7 +588,19 @@ export async function dispatchCliCommand(
         ssoSubject: getFlagValue(args, "--sso"),
         scimExternalId: getFlagValue(args, "--scim"),
       });
-      console.log(JSON.stringify(enrolled, null, 2));
+      console.log(
+        JSON.stringify(
+          {
+            status: "enrolled",
+            version: enrolled.version,
+            control_plane_url: url,
+            org,
+            enrolled_at: enrolled.enrolled_at,
+          },
+          null,
+          2,
+        ),
+      );
       return {};
     }
     case "sync": {

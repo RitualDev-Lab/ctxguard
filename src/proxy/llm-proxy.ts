@@ -5,6 +5,7 @@ import { CtxGuardEngine } from "../core/engine.js";
 import { estimateUsdSaved } from "../telemetry/metrics.js";
 import { exportOtlpMetrics, formatPrometheusMetrics } from "../telemetry/otel.js";
 import type { SavingsEvent } from "../types.js";
+import { stripTrailingSlashes } from "../utils/string.js";
 import {
   type AlignedPayloadResult,
   type PrefixAlignStats,
@@ -213,11 +214,9 @@ async function readRequestBody(req: http.IncomingMessage, maxBytes: number): Pro
  */
 export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<RunningProxy> {
   const engine = options.engine ?? new CtxGuardEngine(options.workspaceDir ?? process.cwd());
-  const upstreamBase = (
-    options.upstreamUrl ??
-    process.env.CTXGUARD_UPSTREAM_URL ??
-    "https://api.anthropic.com"
-  ).replace(/\/+$/, "");
+  const upstreamBase = stripTrailingSlashes(
+    options.upstreamUrl ?? process.env.CTXGUARD_UPSTREAM_URL ?? "https://api.anthropic.com",
+  );
   const primaryPool =
     options.upstreamPool && options.upstreamPool.length > 0
       ? options.upstreamPool
@@ -623,7 +622,7 @@ export async function startLlmProxy(options: LlmProxyOptions = {}): Promise<Runn
           };
           try {
             const candidate = await fetch(
-              `${fb.upstreamUrl.replace(/\/+$/, "")}${translated.path}`,
+              `${stripTrailingSlashes(fb.upstreamUrl)}${translated.path}`,
               {
                 method: "POST",
                 headers: fbHeaders,

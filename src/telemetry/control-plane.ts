@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { fetchAndApplyPolicyBundle } from "../security/policy-bundle.js";
+import { stripTrailingSlashes } from "../utils/string.js";
 import { type ContextDebtReport, analyzeContextDebt } from "./context-debt.js";
 
 export interface SsoScimIdentity {
@@ -87,7 +88,7 @@ export function enrollControlPlane(
 ): ControlPlaneEnrollment {
   const record: ControlPlaneEnrollment = {
     version: 1,
-    control_plane_url: options.url.replace(/\/+$/, ""),
+    control_plane_url: stripTrailingSlashes(options.url),
     org: options.org.trim(),
     identity: resolveSsoIdentity({
       ssoSubject: options.ssoSubject,

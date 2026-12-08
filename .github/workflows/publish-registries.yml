@@ -5,14 +5,14 @@ on:
     types: [published]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  id-token: write
+permissions: read-all
 
 jobs:
   vscode-and-openvsx:
     name: Package & Publish VS Code Extension (.vsix)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -59,6 +59,9 @@ jobs:
   mcp-registry:
     name: Validate & Publish Official MCP Registry (server.json)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

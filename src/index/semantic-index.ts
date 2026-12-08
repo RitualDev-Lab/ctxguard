@@ -629,18 +629,44 @@ export class PersistentSemanticIndex {
       scores.set(file, cur);
     };
 
-    const filePathRe =
-      /([A-Za-z0-9_./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go))(?::(\d+)|\s+line\s+(\d+))/gi;
-    let m = filePathRe.exec(traceText);
-    while (m) {
-      const rawFile = m[1].replace(/\\/g, "/").replace(/^\.\//, "");
+    const traceExts = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rs", ".go"];
+    const hasTraceExt = (candidate: string): boolean => {
+      const lower = candidate.toLowerCase();
+      return traceExts.some((ext) => lower.endsWith(ext) && lower.length > ext.length);
+    };
+    const tokens = traceText.split(/[\s()"',[\]<>]+/);
+    const mentionedFiles: string[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) continue;
+      const colonIdx = tok.indexOf(":");
+      if (colonIdx > 0) {
+        const filePart = tok.slice(0, colonIdx);
+        const lineChar = tok.charCodeAt(colonIdx + 1);
+        if (lineChar >= 48 && lineChar <= 57 && hasTraceExt(filePart)) {
+          mentionedFiles.push(filePart);
+        }
+        continue;
+      }
+      if (
+        hasTraceExt(tok) &&
+        tokens[i + 1]?.toLowerCase() === "line" &&
+        tokens[i + 2] &&
+        tokens[i + 2].charCodeAt(0) >= 48 &&
+        tokens[i + 2].charCodeAt(0) <= 57
+      ) {
+        mentionedFiles.push(tok);
+      }
+    }
+
+    for (const rawMention of mentionedFiles) {
+      const rawFile = rawMention.replace(/\\/g, "/").replace(/^\.\//, "");
       const matched = knownFiles.has(rawFile)
         ? rawFile
         : Array.from(knownFiles).find((f) => rawFile.endsWith(`/${f}`) || f.endsWith(rawFile));
       if (matched) {
         bump(matched, 6, "mentioned in error trace");
       }
-      m = filePathRe.exec(traceText);
     }
 
     // Also match exact indexed symbol names appearing inside error messages

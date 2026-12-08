@@ -11,13 +11,14 @@ on:
         required: false
         default: "v0.1.0"
 
-permissions:
-  contents: write
+permissions: read-all
 
 jobs:
   build-binaries:
     name: Build Binaries (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
