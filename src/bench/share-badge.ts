@@ -142,6 +142,8 @@ export function renderShareMarkdownCard(
     `| Estimated Session Savings | **$${card.estimated_usd_saved.toFixed(6)}** |`,
     `| Proof Digest | \`sha256:${card.payload_sha256.slice(0, 16)}\` |`,
     "",
+    "<sub>Powered by [RitualDev-Lab/ctxguard](https://github.com/RitualDev-Lab/ctxguard) — ⭐ Star us on GitHub if this cut your token bill.</sub>",
+    "",
   ].join("\n");
 }
 

@@ -481,6 +481,9 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(report, null, 2));
         } else {
           console.log(formatBenchmarkReport(report));
+          console.log(
+            `\nSaved $${report.estimated_usd_saved.toFixed(4)} — ⭐ Star us at https://github.com/RitualDev-Lab/ctxguard`,
+          );
         }
         break;
       }
@@ -501,6 +504,7 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(report, null, 2));
         } else {
           console.log(formatDoctorReport(report));
+          console.log("\n⭐ Star ctxguard on GitHub: https://github.com/RitualDev-Lab/ctxguard");
         }
         if (!report.healthy) process.exit(1);
         break;

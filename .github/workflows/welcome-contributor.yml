@@ -1,0 +1,68 @@
+name: 💬 PR & Issue Contributor Welcome
+
+on:
+  pull_request_target:
+    types: [opened]
+  issues:
+    types: [opened]
+
+permissions: read-all
+
+jobs:
+  welcome-contributor:
+    name: Welcome Contributor
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Welcome Pull Request Contributor
+        if: github.event_name == 'pull_request_target'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const author = pr.user.login;
+            if (pr.user.type === 'Bot') return;
+
+            const body = [
+              `### 👋 Thanks for opening this Pull Request, @${author}!`,
+              '',
+              'Thank you for contributing to **ctxguard**! ⚡',
+              '',
+              '- CI will validate TypeScript CLI/MCP (`Node 20/22/24`), Rust core, Go proxy, and Python SDK tests.',
+              '- A maintainer from @RitualDev-Lab will review your changes shortly.',
+              '',
+              '> ⭐ **Quick favor:** If `ctxguard` helped shrink your agent token bills, please consider starring [**RitualDev-Lab/ctxguard**](https://github.com/RitualDev-Lab/ctxguard)!'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+              body
+            });
+
+      - name: Welcome Issue Author
+        if: github.event_name == 'issues'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const author = issue.user.login;
+            if (issue.user.type === 'Bot') return;
+
+            const body = [
+              `### 👋 Thanks for opening this issue, @${author}!`,
+              '',
+              'We appreciate your feedback on **ctxguard**. A maintainer from @RitualDev-Lab will review this shortly.',
+              '',
+              '> ⭐ Finding `ctxguard` useful? Consider starring [**RitualDev-Lab/ctxguard**](https://github.com/RitualDev-Lab/ctxguard)!'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issue.number,
+              body
+            });
