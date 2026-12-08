@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🔒 Report a Security Vulnerability Privately
+    url: https://github.com/RitualDev-Lab/ctxguard/security/advisories/new
+    about: Responsibly disclose vulnerabilities or sandbox/redaction bypasses privately.
+  - name: ⚡ GitHub Marketplace Action
+    url: https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate
+    about: CI log compactor and PR policy gate documentation for GitHub Actions.
+  - name: 📦 npm Package & CLI Docs
+    url: https://www.npmjs.com/package/@ritualdev-lab/ctxguard
+    about: Installation instructions and CLI reference for @ritualdev-lab/ctxguard.
+  - name: 🤖 AI Engine Context Spec (llms.txt)
+    url: https://github.com/RitualDev-Lab/ctxguard/blob/main/llms.txt
+    about: Machine-readable llms.txt reference for LLMs and coding agents.

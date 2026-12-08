@@ -1,0 +1,89 @@
+# ctxguard
+> Enterprise Context Optimization, Security & Prompt-Cache Alignment Gateway for AI Coding Agents
+
+ctxguard is an open-source, local-first CLI, Model Context Protocol (MCP) server, native Rust engine, and Go/TypeScript LLM reverse proxy that reduces multi-turn coding-agent `Cache read` token bloat by 70%+ while redacting secrets and enforcing TOML sandbox policies prior to prompt ingestion.
+
+- GitHub Repository: https://github.com/RitualDev-Lab/ctxguard
+- npm Package: https://www.npmjs.com/package/@ritualdev-lab/ctxguard
+- PyPI Package: https://pypi.org/project/ritualdev-ctxguard/
+- GitHub Marketplace Action: https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate
+- Official MCP Registry ID: `io.github.RitualDev-Lab/ctxguard`
+- Container Registry: `ghcr.io/ritualdev-lab/ctxguard:latest`
+- Homebrew: `brew install ritualdev-lab/tap/ctxguard`
+- License: MIT (https://github.com/RitualDev-Lab/ctxguard/blob/main/LICENSE)
+
+## Quick Install & Onboarding
+```bash
+# Wrap noisy commands with ANSI stripping, log deduplication, and token budgets
+npx @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
+
+# Read AST skeletons with # Lstart-Lend spans (TS, TSX, JS, Python, Rust, Go, Java, C, C++, C#, SQL, Ruby, PHP)
+npx @ritualdev-lab/ctxguard read src/server.ts
+
+# Auto-wire Claude Code, Cursor, Windsurf, Cline, Roo Code, OpenCode, Copilot, Codex CLI & Antigravity
+npx @ritualdev-lab/ctxguard init --policy
+
+# Start Anthropic / OpenAI HTTP reverse proxy + live web telemetry dashboard
+npx @ritualdev-lab/ctxguard proxy --port 4870 --upstream https://api.anthropic.com
+
+# Verify cryptographic HMAC-SHA256 audit chain and sandbox health
+npx @ritualdev-lab/ctxguard doctor
+npx @ritualdev-lab/ctxguard audit verify
+```
+
+## MCP Server Configuration (`mcpServers`)
+Add to `claude_desktop_config.json`, `.mcp.json`, or `.cursor/mcp.json`:
+```json
+{
+  "mcpServers": {
+    "ctxguard": {
+      "command": "npx",
+      "args": ["-y", "@ritualdev-lab/ctxguard", "mcp"]
+    }
+  }
+}
+```
+
+## Core MCP Tools (`ctxguard mcp`)
+- `ctx_read_file`: Tree-sitter AST skeletoning + secret redaction + SHA-256 unchanged/diff stubs.
+- `ctx_read_span`: Targeted inclusive line-range reader.
+- `ctx_exec` / `ctx_sandbox_exec`: Sandboxed command execution with optional Copy-on-Write isolation, log compaction, and patchset extraction.
+- `ctx_compact_log`: Noise-stripped, deduplicated log compaction with pre-ingestion secret redaction.
+- `ctx_fold_json`: Structural folding of deep JSON, OpenAPI, GraphQL, and DB query dumps.
+- `ctx_stats`: Cumulative token savings, cache-hit attribution, USD saved, and redaction counts.
+- `ctx_verify_audit`: Tamper verification for `.ctxguard/audit.jsonl` HMAC-SHA256 ledger.
+- `ctx_symbol` / `ctx_callers` / `ctx_impact` / `ctx_dependency_path`: Commit-keyed Semantic Repo Index and speculative pre-fetch.
+- `ctx_rename_symbol` / `ctx_regex_replace_ast`: AST-scoped multi-file refactoring.
+- `ctx_checkpoint`: Plan-and-Verify git/workspace snapshots and rollbacks.
+- `ctx_create_handoff`: HMAC-signed sub-agent context handoff capsules.
+- `ctx_find_tool` / `ctx_invoke_tool`: Lazy Schema Router multiplexing downstream MCP servers behind 2 meta-tools.
+
+## Python SDK Usage (`pip install ritualdev-ctxguard`)
+```python
+from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets
+
+report = redact_secrets("GITHUB_TOKEN=ghp_exampletokenvalue1234567890")
+aligned, stats = align_prompt_payload({
+    "system": "System instructions",
+    "tools": [{"name": "b_tool"}, {"name": "a_tool"}],
+    "messages": [{"role": "user", "content": "Hello"}],
+})
+client = CtxGuardClient("http://127.0.0.1:4870", user_id="ci-agent")
+```
+
+## GitHub Actions CI Log Compactor
+```yaml
+- uses: RitualDev-Lab/ctxguard@v0.1.2
+  if: always()
+  with:
+    log-path: "test-output.log"
+    changed-only: "true"
+    comment-pr: "true"
+    max-blob-kb: "512"
+```
+
+## Core Technical & Security Guarantees
+- Native Rust `tree-sitter` (13 languages) + `tiktoken-rs` exact token budgeting.
+- Deterministic prompt prefix & tool sorting plus `cache_control: { type: "ephemeral" }` injection across Anthropic and OpenAI payloads.
+- Pre-ingestion TOML sandbox policy enforcement, secret vault pseudonymization, bearer-auth/tenant-isolated proxy telemetry, and HMAC-SHA256 audit logging.
+- 100% local-first execution with zero mandatory cloud telemetry.

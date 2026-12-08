@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 authors = [
   { name = "RitualDev-Lab", email = "security@ritualdev.io" }
 ]
-keywords = ["llm", "mcp", "context", "tokens", "prompt-cache", "security", "otel"]
+keywords = ["llm", "mcp", "model-context-protocol", "context-optimization", "tokens", "prompt-cache", "secret-redaction", "claude-code", "security", "otel"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",

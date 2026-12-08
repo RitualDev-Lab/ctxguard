@@ -1,35 +1,53 @@
 # ctxguard ⚡
 
-> **Enterprise Context Optimization, Security & Prompt-Cache Gateway (`v0.1.2`)**  
-> Slash prompt `Cache read` token explosions by 70%+ with **Multi-Language Tree-sitter AST Skeletons**, **Log Deduplication & Noise Stripping**, **Pre-Ingestion Secret Redaction**, **TOML Sandbox Policies**, **HMAC-SHA256 Audit Logging**, and **Deterministic KV Prompt-Cache Prefix Alignment**.
+> **Open-source LLM Context Optimization, Security & Prompt-Cache Gateway (`v0.1.2`)**  
+> **TL;DR:** `ctxguard` sits between AI coding agents (Claude Code, Cursor, Windsurf, Cline, Copilot, Codex CLI, Antigravity) and your codebase or LLM APIs to **cut `Cache read` token bloat by 70%+**, preserve deterministic **KV prompt-cache hits**, redact **`.env` secrets and API keys** before prompt ingestion, and log every action in an immutable **HMAC-SHA256 audit chain**.
 
-[![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions)
+[![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub_Marketplace-ctxguard-2563eb?style=flat-square&logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)
 [![Release](https://img.shields.io/github/v/release/RitualDev-Lab/ctxguard?style=flat-square&color=38bdf8)](https://github.com/RitualDev-Lab/ctxguard/releases)
 [![npm](https://img.shields.io/npm/v/@ritualdev-lab/ctxguard?style=flat-square&color=cb3837&logo=npm)](https://www.npmjs.com/package/@ritualdev-lab/ctxguard)
 [![PyPI](https://img.shields.io/pypi/v/ritualdev-ctxguard?style=flat-square&color=3775A9&logo=pypi&logoColor=white)](https://pypi.org/project/ritualdev-ctxguard/)
 [![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fritualdev--lab%2Fctxguard-06b6d4?style=flat-square&logo=docker&logoColor=white)](https://github.com/orgs/RitualDev-Lab/packages?repo_name=ctxguard)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-RitualDev--Lab-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/RitualDev-Lab)
+
+[Why ctxguard?](#why-ctxguard) · [Architecture](#multi-engine-architecture) · [Quickstart](#quickstart) · [Supported Stack](#supported-ides-languages--apis) · [MCP Tools](#mcp-tools-exposed-ctxguard-mcp) · [FAQ](#frequently-asked-questions-faq) · [`llms.txt`](llms.txt)
 
 ---
 
 ## Why `ctxguard`?
 
-In multi-turn coding loops (Claude Code, Cursor, Windsurf, Antigravity), dumping a single 1,500-line file or verbose test log into turn 3 gets re-billed as **`Cache read`** on every subsequent turn (turns 4..50).
+In multi-turn AI coding sessions (Claude Code, Cursor, Windsurf, Cline, Codex CLI, Antigravity), dumping a single 1,500-line file, JSON dump, or verbose test log into turn 3 gets re-billed as **`Cache read`** on every subsequent turn (turns 4 through 50). Worse, unsorted MCP tool definitions and dynamic metadata break Anthropic and OpenAI prompt-cache prefixes, forcing costly cache misses.
 
-`ctxguard` intercepts and optimizes payloads **before prompt ingestion**—keeping system and tool prefixes deterministically aligned so KV prompt caching stays hot while cutting context bloat by 70%+.
+**`ctxguard` intercepts payloads before prompt ingestion**—combining native Rust Tree-sitter AST skeletons, log deduplication, TOML sandbox policy checks, reversible secret redaction, and deterministic KV prompt-cache alignment in a 100% local-first runtime.
+
+| Agent Pain Point | Without `ctxguard` | With `ctxguard` |
+| :--- | :--- | :--- |
+| **Repeated file reads** | Re-reads entire files verbatim on every turn (`1,500+ lines`) | Serves compact **Tree-sitter AST skeletons** + `# Lstart-Lend` spans, then 1-line **SHA-256 unchanged stubs** or line diffs |
+| **Noisy test & build logs** | Streams raw ANSI progress bars, passing suites & stack repetition | Strips ANSI chatter and deduplicates passing noise under hard **`tiktoken-rs` token caps** (`>70%` smaller) |
+| **Prompt-cache misses** | Non-deterministic tool ordering breaks Anthropic/OpenAI KV cache prefixes | Sorts tool schemas deterministically and injects sliding **`cache_control: { type: "ephemeral" }`** breakpoints |
+| **Credential & PII leaks** | `.env` tokens, AWS/GitHub keys, and PEM blocks leak into third-party prompts | Pre-ingestion **reversible vault pseudonymization** + TOML sandbox rules + **HMAC-SHA256** audit ledger |
+| **Verbose CI failures** | Raw multi-megabyte CI logs bury root-cause errors in PR runs | **[GitHub Marketplace Action](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)** posts one compacted sticky PR summary & enforces policy gates |
 
 ---
 
-## Multi-Engine Architecture (Phase 1 – Phase 3)
+## Multi-Engine Architecture
 
 | Layer | Technology | Capabilities |
 | :--- | :--- | :--- |
 | **Native Core (`crates/ctxguard-core`)** | **Rust** | `tree-sitter` AST skeletons (TS, TSX, JS, Python, Rust, Go, Java, C, C++, C#, SQL, Ruby, PHP), `tiktoken-rs` hard token caps, ANSI/test-noise stripping + log dedup, JSON structural folding, SHA-256 session diff cache, secret redaction, TOML sandbox policy, HMAC-SHA256 audit chain. |
-| **LLM Reverse Proxy (`go-proxy/`, `src/proxy/`)** | **Go + TypeScript** | Anthropic `/v1/messages` & OpenAI `/v1/chat/completions` proxy with deterministic tool sorting, `cache_control: { type: "ephemeral" }` breakpoint injection, oversized `tool_result` folding, `/metrics` (Prometheus), `/api/stats` (multi-user OTel), OTLP export, and `/dashboard` web UI. |
-| **CLI, MCP Server & Hooks (`src/`)** | **TypeScript** | `wrap`, `read`, `compact`, `mcp`, `proxy`, `dashboard`, `skill`, `audit verify`, `policy check`, `init --policy`, `stats`, Claude Code `settings.json` hooks. |
-| **Ecosystem (`vscode-extension/`, `sdks/python/`)** | **VS Code + Python** | Live status bar + Webview telemetry panel in VS Code (`vscode-ctxguard`), repo-stack `SKILL.md` generator, zero-dependency Python SDK (`pip install ritualdev-ctxguard`), and multi-arch binary release workflows. |
+| **LLM Reverse Proxy (`go-proxy/`, `src/proxy/`)** | **Go + TypeScript** | Anthropic `/v1/messages` & OpenAI `/v1/chat/completions` proxy with bearer-token & tenant isolation, LRU/TTL bounded session state, deterministic tool sorting, `cache_control: { type: "ephemeral" }` breakpoint injection, oversized `tool_result` folding, `/metrics` (Prometheus), `/api/stats` (OTel), OTLP export, and `/dashboard` web UI. |
+| **CLI, MCP Server & Hooks (`src/`)** | **TypeScript** | `wrap`, `read`, `compact`, `mcp`, `proxy`, `dashboard`, `skill`, `audit verify`, `policy check`, `init --policy`, `stats`, Claude Code `settings.json` hooks, commit-keyed Semantic Repo Index, and Lazy MCP Schema Router (`ctx_find_tool` / `ctx_invoke_tool`). |
+| **Ecosystem (`vscode-extension/`, `sdks/python/`)** | **VS Code + Python** | Live status bar + Webview telemetry panel in VS Code (`vscode-ctxguard`), repo-stack `SKILL.md` generator, zero-dependency Python SDK (`pip install ritualdev-ctxguard`), Grafana + Helm + Docker sidecars, and GitHub Marketplace Action. |
+
+---
+
+## Supported IDEs, Languages & APIs
+
+- **AI Coding Clients (`ctxguard init --policy`)**: Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, and Antigravity.
+- **Native Rust Tree-sitter AST & Semantic Indexing**: TypeScript (`.ts`), TSX (`.tsx`), JavaScript (`.js`/`.jsx`), Python (`.py`), Rust (`.rs`), Go (`.go`), Java (`.java`), C (`.c`/`.h`), C++ (`.cpp`/`.cc`/`.cxx`/`.hpp`), C# (`.cs`), SQL (`.sql`), Ruby (`.rb`), and PHP (`.php`).
+- **LLM API & Gateway Compatibility**: Anthropic `/v1/messages` (streaming SSE + `cache_read` attribution), OpenAI `/v1/chat/completions` (HTTP 429 failover), and local Ollama endpoints.
 
 ---
 
@@ -61,7 +79,7 @@ npx @ritualdev-lab/ctxguard proxy --port 4870 --upstream https://api.anthropic.c
 cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstreams https://api.anthropic.com --fast-upstream http://127.0.0.1:11434
 ```
 
-### 3b. Production Team Sidecar & GitHub Marketplace Action
+### 4. Production Team Sidecar & GitHub Marketplace Action
 ```bash
 # Team Go proxy + shared Semantic Index + Prometheus + pre-configured Grafana ROI dashboards
 cd deploy && docker compose up -d
@@ -81,7 +99,7 @@ Use **[`RitualDev-Lab/ctxguard@v0.1.2`](https://github.com/marketplace/actions/c
     max-blob-kb: "512"
 ```
 
-### 4. Zero-Config Multi-IDE Fleet Onboarding (`ctxguard init`)
+### 5. Zero-Config Multi-IDE Fleet Onboarding (`ctxguard init`)
 ```bash
 # Auto-discovers, wires, and verifies installed AI coding clients in one pass:
 # Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, Antigravity
@@ -90,20 +108,20 @@ npx @ritualdev-lab/ctxguard init --policy
 # Wire all 8 clients regardless of prior config detection, or preview first with --dry-run
 npx @ritualdev-lab/ctxguard init --all --dry-run
 
-# Verify & ship cryptographic HMAC-SHA256 audit chain + tune policy rules
+# Verify cryptographic HMAC-SHA256 audit chain + tune policy rules
 npx @ritualdev-lab/ctxguard audit verify
 npx @ritualdev-lab/ctxguard policy optimize
 ```
 
-### 4b. Multi-Registry Installation & Distribution
+### 6. Multi-Registry Installation & Distribution
 - **npm**: `npx @ritualdev-lab/ctxguard` (plus native platform packages `@ritualdev-lab/ctxguard-{linux-x64,win32-x64,darwin-arm64}`)
-- **PyPI**: `pip install ritualdev-ctxguard` (`from ctxguard import ...`)
+- **PyPI**: `pip install ritualdev-ctxguard` (`from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets`)
 - **Container / GitHub Packages**: `docker pull ghcr.io/ritualdev-lab/ctxguard:latest`
 - **Homebrew**: `brew install ritualdev-lab/tap/ctxguard`
 - **VS Code Marketplace / Open VSX**: `vscode-ctxguard`
 - **Official MCP Registry**: `io.github.RitualDev-Lab/ctxguard` ([server.json](server.json))
 
-### 5. Benchmark Savings, Check Health & Inspect Live Telemetry
+### 7. Benchmark Savings, Check Health & Inspect Live Telemetry
 ```bash
 # Replay a recorded .jsonl session (or --sample) to prove cache-read & USD savings
 npx @ritualdev-lab/ctxguard bench --sample
@@ -120,10 +138,12 @@ npx @ritualdev-lab/ctxguard symbol verifyToken --impact
 npx @ritualdev-lab/ctxguard path handleLogin querySession
 npx @ritualdev-lab/ctxguard refactor rename oldFn newFn --dry-run
 npx @ritualdev-lab/ctxguard checkpoint create --label pre-edit
+
 # Run risky commands inside an isolated CoW overlay & inspect unified security fabric
 npx @ritualdev-lab/ctxguard sandbox -- npm test
 npx @ritualdev-lab/ctxguard policy check "DROP TABLE users" --type sql
 npx @ritualdev-lab/ctxguard fabric status
+
 # Inspect Context Debt hotspots, share signed savings badges & sync Cloud Control Plane
 npx @ritualdev-lab/ctxguard debt
 npx @ritualdev-lab/ctxguard bench --share
@@ -172,6 +192,25 @@ cd vscode-extension && npm install && npm run build
 
 ---
 
+## Frequently Asked Questions (FAQ)
+
+### What is `ctxguard` and how does it reduce AI coding agent token costs?
+`ctxguard` is an open-source MCP server, CLI wrapper, and HTTP LLM reverse proxy built for AI coding agents. Instead of injecting raw source files, repetitive test logs, and unaligned JSON into every turn—where they get re-billed repeatedly as `Cache read` tokens—`ctxguard` serves Tree-sitter AST skeletons, SHA-256 diff stubs, and deduplicated logs under strict `tiktoken-rs` token budgets.
+
+### How does `ctxguard` preserve Anthropic and OpenAI prompt caching?
+Prompt caches invalidate whenever tool arrays, system prefixes, or early messages mutate. Both the TypeScript and Go reverse proxies in `ctxguard` sort tool definitions deterministically, fold oversized `tool_result` histories, and inject sliding `cache_control: { type: "ephemeral" }` breakpoints so upstream KV caches remain warm across long multi-turn agent loops.
+
+### Which programming languages and IDEs work with `ctxguard`?
+Native Rust Tree-sitter AST skeletoning and semantic indexing support 13 languages out of the box: **TypeScript, TSX, JavaScript, Python, Rust, Go, Java, C, C++, C#, SQL, Ruby, and PHP**. Running `ctxguard init --policy` auto-configures **Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, and Antigravity**.
+
+### How does `ctxguard` prevent leaking `.env` secrets or API keys?
+Every file read, log compaction, and JSON fold passes through TOML sandbox policy enforcement and pre-ingestion secret redaction before touching an LLM prompt. Sensitive tokens are replaced with reversible session surrogates in a local AES-GCM/scrypt-backed vault, and every access decision is recorded in a tamper-evident **HMAC-SHA256** audit chain.
+
+### Can `ctxguard` run 100% locally without external cloud calls?
+Yes. The Rust native engine, TypeScript CLI/MCP server, Go reverse proxy, and Python SDK operate entirely locally with zero mandatory cloud telemetry, and support routing directly to local OpenAI-compatible or Ollama endpoints.
+
+---
+
 ## 💖 Sponsor & Support Open-Source Development
 
 `ctxguard` is 100% open-source and MIT licensed. Your sponsorship directly funds cross-platform Rust/Go/TypeScript CI runners, benchmark infrastructure, and local-first AI security tooling.
@@ -192,6 +231,9 @@ cd vscode-extension && npm install && npm run build
 
 ---
 
-## License
+## Security, AI Specs & License
 
-MIT © [RitualDev Lab](https://ritualdev.in)
+- **Security Policy**: [SECURITY.md](SECURITY.md) — Report vulnerabilities via [GitHub Private Security Advisories](https://github.com/RitualDev-Lab/ctxguard/security/advisories/new)
+- **AI / LLM Machine Specification**: [`llms.txt`](llms.txt) · [`SKILL.md`](SKILL.md)
+- **Issue & PR Templates**: [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) · [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)
+- **License**: [MIT](LICENSE) © [RitualDev Lab](https://ritualdev.in)
