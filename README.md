@@ -40,7 +40,7 @@ pnpm dlx @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
 
 ---
 
-## Why `ctxguard`?
+## Features & Why `ctxguard`?
 
 In multi-turn AI coding sessions (Claude Code, Cursor, Windsurf, Cline, Codex CLI, Antigravity), dumping a single 1,500-line file, JSON dump, or verbose test log into turn 3 gets re-billed as **`Cache read`** on every subsequent turn (turns 4 through 50). Worse, unsorted MCP tool definitions and dynamic metadata break Anthropic and OpenAI prompt-cache prefixes, forcing costly cache misses.
 
@@ -195,7 +195,7 @@ npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 
 ---
 
-## Building & Testing from Source
+## Configuration & Building from Source
 
 ```bash
 # TypeScript CLI, MCP Server, Proxy & Dashboard

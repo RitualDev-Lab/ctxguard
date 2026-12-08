@@ -5,28 +5,43 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ritualdev-ctxguard"
 version = "0.1.2"
-description = "Enterprise Context Optimization & Prompt-Cache Alignment Gateway SDK for Python agents"
+description = "MCP context proxy & KV prompt-cache alignment Python SDK cutting AI coding agent token bloat 70%+."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [
   { name = "RitualDev-Lab", email = "security@ritualdev.io" }
 ]
-keywords = ["llm", "mcp", "model-context-protocol", "context-optimization", "tokens", "prompt-cache", "secret-redaction", "claude-code", "security", "otel"]
+keywords = [
+  "ctxguard", "llm", "mcp", "model-context-protocol", "context-optimization",
+  "tokens", "token-reduction", "prompt-cache", "kv-cache", "secret-redaction",
+  "claude-code", "cursor", "tree-sitter", "security", "otel"
+]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
-  "Topic :: Software Development :: Build Tools"
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed"
 ]
 dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/RitualDev-Lab/ctxguard"
 Repository = "https://github.com/RitualDev-Lab/ctxguard"
+Issues = "https://github.com/RitualDev-Lab/ctxguard/issues"
+Documentation = "https://github.com/RitualDev-Lab/ctxguard#readme"
+Changelog = "https://github.com/RitualDev-Lab/ctxguard/releases"
 
 [tool.setuptools.packages.find]
 include = ["ctxguard*"]
+
+[tool.setuptools.package-data]
+ctxguard = ["py.typed"]

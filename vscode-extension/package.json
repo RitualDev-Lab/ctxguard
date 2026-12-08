@@ -12,12 +12,18 @@
   "keywords": [
     "ctxguard",
     "mcp",
+    "model-context-protocol",
     "context-optimization",
     "tokens",
+    "token-reduction",
     "prompt-cache",
+    "kv-cache",
     "tree-sitter",
+    "secret-redaction",
     "security",
     "telemetry",
+    "cursor",
+    "claude-code",
     "ai-agents"
   ],
   "repository": {
