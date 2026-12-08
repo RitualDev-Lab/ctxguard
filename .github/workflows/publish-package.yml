@@ -35,10 +35,12 @@ jobs:
           npm run build
           npm test
 
-      - name: Pack Release Tarball
+      - name: Pack & Verify Release Tarball
         run: |
-          mkdir -p release-artifacts
+          mkdir -p release-artifacts /tmp/ctxguard-gpr-verify
           npm pack --pack-destination release-artifacts
+          npm install --prefix /tmp/ctxguard-gpr-verify ./release-artifacts/*.tgz --ignore-scripts --no-audit --no-fund
+          /tmp/ctxguard-gpr-verify/node_modules/.bin/ctxguard --help >/dev/null
 
       - name: Publish to GitHub Packages
         env:

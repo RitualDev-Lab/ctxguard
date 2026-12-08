@@ -5,14 +5,14 @@ on:
     types: [published]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
+permissions: read-all
 
 jobs:
   build-native:
     name: Build Platform Native Binaries (${{ matrix.pkg }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +63,9 @@ jobs:
   publish-npm:
     needs: build-native
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -94,6 +97,14 @@ jobs:
             fi
           done
           node scripts/build-platform-packages.mjs target/release --inject-optional-deps
+
+      - name: Clean-Environment Tarball Smoke Verification
+        run: |
+          mkdir -p /tmp/ctxguard-tarballs /tmp/ctxguard-clean-install
+          npm pack --pack-destination /tmp/ctxguard-tarballs
+          npm install --prefix /tmp/ctxguard-clean-install /tmp/ctxguard-tarballs/*.tgz --ignore-scripts --no-audit --no-fund
+          /tmp/ctxguard-clean-install/node_modules/.bin/ctxguard --help >/dev/null
+          node --input-type=module -e 'import("/tmp/ctxguard-clean-install/node_modules/@ritualdev-lab/ctxguard/dist/index.js").then((m) => { if (!m) throw new Error("Empty module export"); console.log("Verified clean-env @ritualdev-lab/ctxguard tarball."); })'
 
       - name: Check npm Auth
         id: check

@@ -6,27 +6,27 @@ on:
   issues:
     types: [opened]
 
-permissions: read-all
+permissions: {}
 
 jobs:
-  welcome-contributor:
-    name: Welcome Contributor
+  welcome-pr:
+    name: Welcome Pull Request Contributor
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
-      issues: write
     steps:
       - name: Welcome Pull Request Contributor
-        if: github.event_name == 'pull_request_target'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const pr = context.payload.pull_request;
-            const author = pr.user.login;
-            if (pr.user.type === 'Bot') return;
+            if (!pr || pr.user?.type === 'Bot') return;
+            const safeAuthor = String(pr.user?.login || '').replace(/[^a-zA-Z0-9-]/g, '');
+            if (!safeAuthor) return;
 
             const body = [
-              `### 👋 Thanks for opening this Pull Request, @${author}!`,
+              `### 👋 Thanks for opening this Pull Request, @${safeAuthor}!`,
               '',
               'Thank you for contributing to **ctxguard**! ⚡',
               '',
@@ -43,17 +43,24 @@ jobs:
               body
             });
 
+  welcome-issue:
+    name: Welcome Issue Author
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
       - name: Welcome Issue Author
-        if: github.event_name == 'issues'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const issue = context.payload.issue;
-            const author = issue.user.login;
-            if (issue.user.type === 'Bot') return;
+            if (!issue || issue.user?.type === 'Bot') return;
+            const safeAuthor = String(issue.user?.login || '').replace(/[^a-zA-Z0-9-]/g, '');
+            if (!safeAuthor) return;
 
             const body = [
-              `### 👋 Thanks for opening this issue, @${author}!`,
+              `### 👋 Thanks for opening this issue, @${safeAuthor}!`,
               '',
               'We appreciate your feedback on **ctxguard**. A maintainer from @RitualDev-Lab will review this shortly.',
               '',
