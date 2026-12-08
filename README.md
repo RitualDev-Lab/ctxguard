@@ -107,9 +107,11 @@ npx @ritualdev-lab/ctxguard checkpoint create --label pre-edit
 npx @ritualdev-lab/ctxguard sandbox -- npm test
 npx @ritualdev-lab/ctxguard policy check "DROP TABLE users" --type sql
 npx @ritualdev-lab/ctxguard fabric status
-# Inspect Context Debt hotspots & distill Golden Trajectories into SKILL.md
+# Inspect Context Debt hotspots, share signed savings badges & sync Cloud Control Plane
 npx @ritualdev-lab/ctxguard debt
+npx @ritualdev-lab/ctxguard bench --share
 npx @ritualdev-lab/ctxguard bench --distill --write
+npx @ritualdev-lab/ctxguard login --org ritualdev-lab --url https://cloud.ctxguard.io
 npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 ```
 

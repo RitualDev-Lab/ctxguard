@@ -1,6 +1,7 @@
 export * from "./types.js";
 export * from "./action/gate.js";
 export * from "./bench/runner.js";
+export * from "./bench/share-badge.js";
 export * from "./core/checkpoint.js";
 export * from "./core/engine.js";
 export * from "./core/ts-fallback.js";
@@ -30,6 +31,7 @@ export * from "./security/tuner.js";
 export * from "./security/vault.js";
 export * from "./skill/generator.js";
 export * from "./telemetry/context-debt.js";
+export * from "./telemetry/control-plane.js";
 export * from "./telemetry/metrics.js";
 export * from "./telemetry/otel.js";
 export * from "./telemetry/siem.js";
