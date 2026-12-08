@@ -59,6 +59,7 @@ func main() {
 	upstreamsRaw := flag.String("upstreams", envOr("CTXGUARD_UPSTREAM_POOL", ""), "Comma-separated primary KV-cache node URLs for sticky routing")
 	fastUpstream := flag.String("fast-upstream", envOr("CTXGUARD_FAST_UPSTREAM", ""), "Optional fast/cheap upstream URL for summarization/indexing")
 	fastModel := flag.String("fast-model", envOr("CTXGUARD_FAST_MODEL", "claude-3-5-haiku-latest"), "Model override for background fast tier")
+	fallbackRaw := flag.String("fallback-upstreams", envOr("CTXGUARD_FALLBACK_UPSTREAMS", ""), "Comma-separated provider|url|model fallback specs for 429/5xx continuity")
 	prefixAlign := flag.Bool("prefix-align", true, "Deterministically sort tools and inject cache_control breakpoints")
 	redactSecrets := flag.Bool("redact", true, "Redact credentials and tokens before forwarding")
 	flag.Parse()
@@ -71,6 +72,17 @@ func main() {
 		PrimaryPool:     pool,
 		FastUpstreamURL: *fastUpstream,
 		FastModel:       *fastModel,
+	}
+	var fallbackTargets []align.FallbackTarget
+	for _, spec := range strings.Split(*fallbackRaw, ",") {
+		parts := strings.Split(strings.TrimSpace(spec), "|")
+		if len(parts) == 3 {
+			fallbackTargets = append(fallbackTargets, align.FallbackTarget{
+				Provider:    strings.TrimSpace(parts[0]),
+				UpstreamURL: strings.TrimRight(strings.TrimSpace(parts[1]), "/"),
+				Model:       strings.TrimSpace(parts[2]),
+			})
+		}
 	}
 
 	upstreamURL, err := url.Parse(strings.TrimRight(*upstreamRaw, "/"))
@@ -193,6 +205,35 @@ func main() {
 		}
 
 		upRes, err := client.Do(upReq)
+		failoverUsed := false
+		failoverProvider := ""
+		if len(fallbackTargets) > 0 && parsedDoc != nil && (err != nil || align.IsRetryableFailoverStatus(upRes.StatusCode)) {
+			if upRes != nil {
+				_ = upRes.Body.Close()
+			}
+			canon := align.BuildCanonicalSessionState(sessionID, parsedDoc)
+			for _, fb := range fallbackTargets {
+				fbPath, fbBody := align.TranslateCanonicalToProvider(canon, fb)
+				if fbBytes, mErr := json.Marshal(fbBody); mErr == nil {
+					if fbURL, fpErr := url.Parse(fb.UpstreamURL); fpErr == nil {
+						fbTarget := *fbURL
+						fbTarget.Path = strings.TrimRight(fbURL.Path, "/") + fbPath
+						if fbReq, frErr := http.NewRequestWithContext(r.Context(), http.MethodPost, fbTarget.String(), bytes.NewReader(fbBytes)); frErr == nil {
+							fbReq.Header.Set("Content-Type", "application/json")
+							if candRes, cErr := client.Do(fbReq); cErr == nil {
+								upRes = candRes
+								err = nil
+								failoverUsed = true
+								failoverProvider = fb.Provider
+								if !align.IsRetryableFailoverStatus(candRes.StatusCode) {
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -206,6 +247,10 @@ func main() {
 		}
 		w.Header().Set("X-CtxGuard-Sticky-Node", decision.UpstreamURL)
 		w.Header().Set("X-CtxGuard-Route-Tier", decision.Tier)
+		if failoverUsed {
+			w.Header().Set("X-CtxGuard-Failover-Used", "true")
+			w.Header().Set("X-CtxGuard-Failover-Provider", failoverProvider)
+		}
 		if hasStats {
 			w.Header().Set("X-CtxGuard-Saved-Tokens", strconv.Itoa(stats.SavedTokens))
 			w.Header().Set("X-CtxGuard-Redactions", strconv.Itoa(stats.RedactionsCount))

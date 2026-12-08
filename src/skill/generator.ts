@@ -1,5 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
+import type { GoldenTrajectoryPlaybook } from "../bench/runner.js";
+
+const PLAYBOOK_START = "<!-- ctxguard:golden-trajectory:start -->";
+const PLAYBOOK_END = "<!-- ctxguard:golden-trajectory:end -->";
 
 export interface DetectedWorkspaceProfile {
   projectName: string;
@@ -131,4 +135,34 @@ export function generateSkillMarkdown(workspaceDir = process.cwd()): string {
   lines.push("");
 
   return lines.join("\n");
+}
+
+/**
+ * Idempotently injects or updates a distilled Golden Trajectory playbook block inside `SKILL.md`
+ * without overwriting custom project rules.
+ */
+export function distillPlaybookIntoSkillFile(
+  workspaceDir: string,
+  playbook: GoldenTrajectoryPlaybook,
+  outFile = path.join(workspaceDir, "SKILL.md"),
+): { path: string; content: string } {
+  const base = fs.existsSync(outFile)
+    ? fs.readFileSync(outFile, "utf-8")
+    : generateSkillMarkdown(workspaceDir);
+
+  const section = `${PLAYBOOK_START}\n${playbook.markdown.trim()}\n${PLAYBOOK_END}\n`;
+  const startIdx = base.indexOf(PLAYBOOK_START);
+  const endIdx = base.indexOf(PLAYBOOK_END);
+
+  let nextContent: string;
+  if (startIdx !== -1 && endIdx > startIdx) {
+    nextContent = `${base.slice(0, startIdx)}${section}${base.slice(endIdx + PLAYBOOK_END.length).replace(/^\r?\n/, "")}`;
+  } else {
+    const sep = base.endsWith("\n") ? "\n" : "\n\n";
+    nextContent = `${base}${sep}${section}`;
+  }
+
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  fs.writeFileSync(outFile, nextContent, "utf-8");
+  return { path: outFile, content: nextContent };
 }
