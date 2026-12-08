@@ -74,6 +74,19 @@ const INDEXABLE_EXTS = new Set([
   ".pyi",
   ".rs",
   ".go",
+  ".java",
+  ".c",
+  ".h",
+  ".cpp",
+  ".cc",
+  ".cxx",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".cs",
+  ".sql",
+  ".rb",
+  ".php",
 ]);
 
 function gitOutput(workspaceDir: string, args: string[]): string {
@@ -148,16 +161,54 @@ function extractFileSymbolsAndCalls(
     if (
       trimmed.startsWith("import ") ||
       trimmed.startsWith("from ") ||
-      trimmed.startsWith("use ")
+      trimmed.startsWith("use ") ||
+      trimmed.startsWith("#include ") ||
+      trimmed.startsWith("using ") ||
+      trimmed.startsWith("require ")
     ) {
       imports.push(trimmed.slice(0, 140));
     }
   }
 
+  const declModifiers = new Set([
+    "export",
+    "default",
+    "public",
+    "private",
+    "protected",
+    "internal",
+    "static",
+    "final",
+    "abstract",
+    "virtual",
+    "sealed",
+    "override",
+    "async",
+  ]);
+  const stripModifiers = (line: string): string => {
+    let rest = line;
+    if (rest.startsWith("pub(")) {
+      const close = rest.indexOf(")");
+      if (close > 0) rest = rest.slice(close + 1).trimStart();
+    } else if (rest.startsWith("pub ")) {
+      rest = rest.slice(4).trimStart();
+    }
+    while (true) {
+      const sp = rest.search(/\s/);
+      if (sp <= 0) break;
+      const head = rest.slice(0, sp);
+      if (!declModifiers.has(head)) break;
+      rest = rest.slice(sp).trimStart();
+    }
+    return rest;
+  };
+
   const defRegex =
-    ext === ".py" || ext === ".pyi"
-      ? /^(\s*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/
-      : /^(?:export\s+)?(?:default\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(function\*?|class|interface|type|enum|fn|struct|impl|func)\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/;
+    ext === ".py" || ext === ".pyi" || ext === ".rb"
+      ? /^(async\s+)?(def|class|module)\s+([A-Za-z_][A-Za-z0-9_]*)/
+      : ext === ".sql"
+        ? /^(?:create)\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(table|view|function|procedure)\s+(?:if\s+not\s+exists\s+)?([A-Za-z_][A-Za-z0-9_.]*)/i
+        : /^(function\*?|class|interface|type|enum|fn|struct|impl|func|record|namespace)\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/;
   const callRegex = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   const ignoreCalls = new Set([
     "if",
@@ -172,11 +223,24 @@ function extractFileSymbolsAndCalls(
 
   for (let i = 0; i < lines.length; i += 1) {
     const trimmed = lines[i].trimStart();
-    const match = defRegex.exec(trimmed);
+    const match =
+      ext === ".py" || ext === ".pyi" || ext === ".rb" || ext === ".sql"
+        ? defRegex.exec(trimmed)
+        : defRegex.exec(stripModifiers(trimmed));
     if (!match) continue;
 
-    const kind = ext === ".py" || ext === ".pyi" ? match[2] : match[1];
-    const name = ext === ".py" || ext === ".pyi" ? match[3] : match[2];
+    const kind =
+      ext === ".py" || ext === ".pyi" || ext === ".rb"
+        ? match[2]
+        : ext === ".sql"
+          ? match[1].toLowerCase()
+          : match[1];
+    const name =
+      ext === ".py" || ext === ".pyi" || ext === ".rb"
+        ? match[3]
+        : ext === ".sql"
+          ? match[2]
+          : match[2];
     const startLine = i + 1;
 
     // Estimate symbol body span cleanly

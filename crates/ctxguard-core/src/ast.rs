@@ -11,6 +11,13 @@ pub enum AstLanguage {
     Python,
     Rust,
     Go,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+    Sql,
+    Ruby,
+    Php,
 }
 
 impl AstLanguage {
@@ -42,6 +49,36 @@ impl AstLanguage {
         if lower == "go" || lower == "golang" || lower.ends_with(".go") {
             return Some(Self::Go);
         }
+        if lower == "java" || lower.ends_with(".java") {
+            return Some(Self::Java);
+        }
+        if lower == "c" || lower.ends_with(".c") || lower.ends_with(".h") {
+            return Some(Self::C);
+        }
+        if lower == "cpp"
+            || lower == "c++"
+            || lower == "cxx"
+            || lower.ends_with(".cpp")
+            || lower.ends_with(".cc")
+            || lower.ends_with(".cxx")
+            || lower.ends_with(".hpp")
+            || lower.ends_with(".hh")
+            || lower.ends_with(".hxx")
+        {
+            return Some(Self::Cpp);
+        }
+        if lower == "cs" || lower == "csharp" || lower == "c#" || lower.ends_with(".cs") {
+            return Some(Self::CSharp);
+        }
+        if lower == "sql" || lower.ends_with(".sql") {
+            return Some(Self::Sql);
+        }
+        if lower == "rb" || lower == "ruby" || lower.ends_with(".rb") {
+            return Some(Self::Ruby);
+        }
+        if lower == "php" || lower.ends_with(".php") {
+            return Some(Self::Php);
+        }
         None
     }
 
@@ -53,6 +90,13 @@ impl AstLanguage {
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Self::Sql => tree_sitter_sequel::LANGUAGE.into(),
+            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Self::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         }
     }
 }
@@ -163,7 +207,49 @@ fn body_child_for_node<'a>(node: Node<'a>, lang: AstLanguage) -> Option<Node<'a>
             }
             _ => None,
         },
+        AstLanguage::Java => match node.kind() {
+            "method_declaration" | "constructor_declaration" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "block" || b.kind() == "constructor_body"),
+            _ => None,
+        },
+        AstLanguage::C | AstLanguage::Cpp => match node.kind() {
+            "function_definition" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "compound_statement"),
+            _ => None,
+        },
+        AstLanguage::CSharp => match node.kind() {
+            "method_declaration" | "constructor_declaration" | "local_function_statement" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "block"),
+            _ => None,
+        },
+        AstLanguage::Sql => match node.kind() {
+            "create_table" => find_first_child_kind(node, "column_definitions"),
+            "create_function" => find_first_child_kind(node, "function_body")
+                .or_else(|| find_first_child_kind(node, "block")),
+            _ => None,
+        },
+        AstLanguage::Ruby => match node.kind() {
+            "method" | "singleton_method" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "body_statement"),
+            _ => None,
+        },
+        AstLanguage::Php => match node.kind() {
+            "function_definition" | "method_declaration" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "compound_statement"),
+            _ => None,
+        },
     }
+}
+
+fn find_first_child_kind<'a>(node: Node<'a>, target_kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    let found = node.children(&mut cursor).find(|c| c.kind() == target_kind);
+    found
 }
 
 fn collect_folds(
@@ -183,6 +269,13 @@ fn collect_folds(
                 AstLanguage::Python => {
                     let indent = line_indent_at(source, body.start_byte());
                     format!("{indent}... # [L{start_row}-L{end_row}: {body_lines} lines]")
+                }
+                AstLanguage::Ruby => {
+                    let indent = line_indent_at(source, body.start_byte());
+                    format!("{indent}# ... [L{start_row}-L{end_row}: {body_lines} lines]")
+                }
+                AstLanguage::Sql => {
+                    format!("( /* ... L{start_row}-L{end_row} ({body_lines} lines) */ )")
                 }
                 _ => format!("{{ /* ... L{start_row}-L{end_row} ({body_lines} lines) */ }}"),
             };
@@ -267,5 +360,57 @@ export function startServer(cfg: Config): void {
         assert!(go_out.contains("func Run(x int) int"));
         assert!(go_out.contains("/* ... L2-L6"));
         assert!(!go_out.contains("b := a + 2"));
+    }
+
+    #[test]
+    fn folds_polyglot_java_c_cpp_csharp_sql_ruby_php() {
+        let opts = SkeletonOptions {
+            min_lines_to_outline: 4,
+            min_body_lines_to_fold: 3,
+        };
+
+        assert_eq!(AstLanguage::from_hint("Service.java"), Some(AstLanguage::Java));
+        assert_eq!(AstLanguage::from_hint("main.c"), Some(AstLanguage::C));
+        assert_eq!(AstLanguage::from_hint("engine.cpp"), Some(AstLanguage::Cpp));
+        assert_eq!(AstLanguage::from_hint("Controller.cs"), Some(AstLanguage::CSharp));
+        assert_eq!(AstLanguage::from_hint("schema.sql"), Some(AstLanguage::Sql));
+        assert_eq!(AstLanguage::from_hint("app.rb"), Some(AstLanguage::Ruby));
+        assert_eq!(AstLanguage::from_hint("index.php"), Some(AstLanguage::Php));
+
+        let java = "package com.demo;\npublic class Auth {\n  public boolean login(String u) {\n    int a = 1;\n    int b = a + 2;\n    return b > 0;\n  }\n}\n";
+        let java_out = outline_code(java, AstLanguage::Java, &opts).expect("outline java");
+        assert!(java_out.contains("public boolean login(String u)"));
+        assert!(java_out.contains("/* ... L3-L7"));
+        assert!(!java_out.contains("int b = a + 2;"));
+
+        let c_src = "#include <stdio.h>\nint add(int x) {\n  int a = x + 1;\n  int b = a + 2;\n  return b;\n}\n";
+        let c_out = outline_code(c_src, AstLanguage::C, &opts).expect("outline c");
+        assert!(c_out.contains("int add(int x)"));
+        assert!(c_out.contains("/* ... L2-L6"));
+
+        let cpp = "namespace core {\nint compute(int x) {\n  int a = x + 1;\n  int b = a + 2;\n  return b;\n}\n}\n";
+        let cpp_out = outline_code(cpp, AstLanguage::Cpp, &opts).expect("outline cpp");
+        assert!(cpp_out.contains("int compute(int x)"));
+        assert!(cpp_out.contains("/* ... L2-L6"));
+
+        let cs = "using System;\npublic class Repo {\n  public int Count() {\n    var x = 1;\n    var y = x + 2;\n    return y;\n  }\n}\n";
+        let cs_out = outline_code(cs, AstLanguage::CSharp, &opts).expect("outline cs");
+        assert!(cs_out.contains("public int Count()"));
+        assert!(cs_out.contains("/* ... L3-L7"));
+
+        let sql = "CREATE TABLE users (\n  id INT PRIMARY KEY,\n  email TEXT NOT NULL,\n  created_at TIMESTAMP\n);\n";
+        let sql_out = outline_code(sql, AstLanguage::Sql, &opts).expect("outline sql");
+        assert!(sql_out.contains("CREATE TABLE users"));
+        assert!(sql_out.contains("/* ... L1-L5"));
+
+        let rb = "class Worker\n  def run(x)\n    a = x + 1\n    b = a + 2\n    b\n  end\nend\n";
+        let rb_out = outline_code(rb, AstLanguage::Ruby, &opts).expect("outline rb");
+        assert!(rb_out.contains("def run(x)"));
+        assert!(rb_out.contains("# ... [L2-L6"));
+
+        let php = "<?php\nfunction handleReq($x) {\n  $a = $x + 1;\n  $b = $a + 2;\n  return $b;\n}\n";
+        let php_out = outline_code(php, AstLanguage::Php, &opts).expect("outline php");
+        assert!(php_out.contains("function handleReq($x)"));
+        assert!(php_out.contains("/* ... L2-L6"));
     }
 }
