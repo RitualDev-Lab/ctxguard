@@ -2,17 +2,32 @@ import type { AuditEntry } from "../security/audit.js";
 
 export type SiemVendor = "datadog" | "splunk" | "loki";
 
+export interface SiemMetadata {
+  org?: string;
+  ssoSubject?: string;
+}
+
 /**
  * Formats immutable HMAC-chained audit records for enterprise SIEM ingestion
  * (Datadog Logs API v2, Splunk HEC, or Grafana Loki).
  */
-export function formatSiemPayload(vendor: SiemVendor, entries: AuditEntry[]): unknown {
+export function formatSiemPayload(
+  vendor: SiemVendor,
+  entries: AuditEntry[],
+  meta: SiemMetadata = {},
+): unknown {
   if (vendor === "datadog") {
     return entries.map((e) => ({
       ddsource: "ctxguard",
       service: "ctxguard-gateway",
       hostname: e.actor,
-      ddtags: `decision:${e.decision},action:${e.action},session:${e.session_id}`,
+      ddtags: [
+        `decision:${e.decision}`,
+        `action:${e.action}`,
+        `session:${e.session_id}`,
+        ...(meta.org ? [`org:${meta.org}`] : []),
+        ...(meta.ssoSubject ? [`sso:${meta.ssoSubject}`] : []),
+      ].join(","),
       message: `${e.action} on ${e.target} (${e.decision}, redacted=${e.redactions_count})`,
       ctxguard: e,
     }));
@@ -25,6 +40,8 @@ export function formatSiemPayload(vendor: SiemVendor, entries: AuditEntry[]): un
           time: Math.floor(new Date(e.timestamp).getTime() / 1000) || Math.floor(Date.now() / 1000),
           sourcetype: "ctxguard:audit",
           source: "ctxguard-gateway",
+          ...(meta.org ? { org: meta.org } : {}),
+          ...(meta.ssoSubject ? { sso_subject: meta.ssoSubject } : {}),
           event: e,
         }),
       )
@@ -35,7 +52,11 @@ export function formatSiemPayload(vendor: SiemVendor, entries: AuditEntry[]): un
   return {
     streams: [
       {
-        stream: { job: "ctxguard", source: "audit_ledger" },
+        stream: {
+          job: "ctxguard",
+          source: "audit_ledger",
+          ...(meta.org ? { org: meta.org } : {}),
+        },
         values: entries.map((e) => [
           `${Math.floor(new Date(e.timestamp).getTime() || Date.now())}000000`,
           JSON.stringify(e),

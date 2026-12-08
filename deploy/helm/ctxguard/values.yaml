@@ -14,8 +14,19 @@ proxy:
   upstreamPool: "https://api.anthropic.com"
   fastUpstreamUrl: ""
   fastModel: "claude-3-5-haiku-latest"
+  fallbackUpstreams: ""
   prefixAlign: true
   redactSecrets: true
+
+controlPlane:
+  enabled: false
+  endpoint: ""
+  org: ""
+  team: "engineering"
+  ssoHeader: "X-Auth-Request-Email"
+  scimHeader: "X-SCIM-External-Id"
+  policySyncIntervalSec: 300
+  debtDigestChannel: "slack"
 
 serviceMonitor:
   enabled: true

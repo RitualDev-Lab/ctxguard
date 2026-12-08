@@ -6,10 +6,13 @@ import { evaluateCiGate } from "./action/gate.js";
 import {
   buildSampleSessionTurns,
   distillGoldenTrajectory,
+  exportShareArtifacts,
   formatBenchmarkReport,
   parseJsonlSession,
   runReplayBenchmark,
+  verifySignedBenchmarkCard,
 } from "./bench/runner.js";
+import type { SignedBenchmarkCard } from "./bench/share-badge.js";
 import { CheckpointManager } from "./core/checkpoint.js";
 import { CtxGuardEngine } from "./core/engine.js";
 import { formatDoctorReport, runDoctor } from "./doctor/checks.js";
@@ -38,6 +41,11 @@ import {
 import { optimizePolicyFromLogs } from "./security/tuner.js";
 import { distillPlaybookIntoSkillFile, generateSkillMarkdown } from "./skill/generator.js";
 import { analyzeContextDebt, formatContextDebtReport } from "./telemetry/context-debt.js";
+import {
+  enrollControlPlane,
+  shipContextDebtDigest,
+  syncWithControlPlane,
+} from "./telemetry/control-plane.js";
 import { type SiemVendor, shipAuditToSiem } from "./telemetry/siem.js";
 
 const VERSION = "0.1.0";
@@ -75,6 +83,8 @@ COMMANDS:
   policy optimize [--apply] Tune compression rules from audit/metrics logs
   policy sync <src>         Verify and apply signed remote ctxguard.toml policy bundle
   fabric status [--json]    Inspect unified ctxguard + AgentShield + DBShield policy/vault/audit contract
+  login --org <org> [opts]  Enroll workspace into hosted Control Plane with SSO/SCIM identity mapping
+  sync [opts]               Sync telemetry, pull signed org policy bundle & send Context Debt digest
   init [opts]               Auto-discover, wire & verify all 8 AI coding clients + SKILL.md & policy
   stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
@@ -428,11 +438,32 @@ async function main(): Promise<void> {
         break;
       }
       case "bench": {
+        const verifyProof = getFlagValue(args, "--verify");
+        if (verifyProof) {
+          const card = JSON.parse(
+            fs.readFileSync(path.resolve(process.cwd(), verifyProof), "utf-8"),
+          ) as SignedBenchmarkCard;
+          const verified = verifySignedBenchmarkCard(card);
+          console.log(JSON.stringify(verified, null, 2));
+          if (!verified.valid) process.exit(1);
+          break;
+        }
         const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
         const turns = targetArg
           ? parseJsonlSession(fs.readFileSync(path.resolve(process.cwd(), targetArg), "utf-8"))
           : buildSampleSessionTurns();
         const report = await runReplayBenchmark(turns);
+        if (args.includes("--share")) {
+          const outDir = path.resolve(
+            process.cwd(),
+            getFlagValue(args, "--out-dir") ?? ".ctxguard/share",
+          );
+          const shared = exportShareArtifacts(report, outDir, {
+            repoLabel: getFlagValue(args, "--repo") ?? path.basename(process.cwd()),
+          });
+          console.log(JSON.stringify(shared, null, 2));
+          break;
+        }
         if (args.includes("--distill")) {
           const playbook = distillGoldenTrajectory(report, turns);
           if (args.includes("--write")) {
@@ -769,6 +800,47 @@ async function main(): Promise<void> {
         } else {
           console.log(formatFleetReport(report));
         }
+        break;
+      }
+      case "login": {
+        const org = getFlagValue(args, "--org");
+        const url = getFlagValue(args, "--url") ?? "https://cloud.ctxguard.io";
+        if (!org) {
+          console.error(
+            "Usage: ctxguard login --org <org-slug> [--url <url>] [--team <team>] [--sso <email>] [--scim <id>]",
+          );
+          process.exit(1);
+        }
+        const enrolled = enrollControlPlane(process.cwd(), {
+          url,
+          org,
+          team: getFlagValue(args, "--team"),
+          ssoSubject: getFlagValue(args, "--sso"),
+          scimExternalId: getFlagValue(args, "--scim"),
+        });
+        console.log(JSON.stringify(enrolled, null, 2));
+        break;
+      }
+      case "sync": {
+        const digestUrl = getFlagValue(args, "--digest-url");
+        if (digestUrl) {
+          const channel = getFlagValue(args, "--channel") === "github-pr" ? "github-pr" : "slack";
+          const res = await shipContextDebtDigest(
+            digestUrl,
+            process.cwd(),
+            channel,
+            getFlagValue(args, "--token"),
+          );
+          console.log(JSON.stringify(res, null, 2));
+          if (!res.ok) process.exit(1);
+          break;
+        }
+        const res = await syncWithControlPlane(process.cwd(), engine, {
+          policyUrl: getFlagValue(args, "--policy-url"),
+          token: getFlagValue(args, "--token"),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        if (!res.ok) process.exit(1);
         break;
       }
       case "stats": {

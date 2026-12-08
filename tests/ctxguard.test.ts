@@ -9,8 +9,11 @@ import { after, before, describe, it } from "node:test";
 import { evaluateCiGate } from "../src/action/gate.js";
 import {
   buildSampleSessionTurns,
+  createSignedBenchmarkCard,
   distillGoldenTrajectory,
+  exportShareArtifacts,
   runReplayBenchmark,
+  verifySignedBenchmarkCard,
 } from "../src/bench/runner.js";
 import { CheckpointManager } from "../src/core/checkpoint.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
@@ -49,6 +52,13 @@ import { optimizePolicyFromLogs } from "../src/security/tuner.js";
 import { SessionSecretVault } from "../src/security/vault.js";
 import { distillPlaybookIntoSkillFile, generateSkillMarkdown } from "../src/skill/generator.js";
 import { analyzeContextDebt } from "../src/telemetry/context-debt.js";
+import {
+  buildContextDebtDigest,
+  enrollControlPlane,
+  resolveSsoIdentity,
+  shipContextDebtDigest,
+  syncWithControlPlane,
+} from "../src/telemetry/control-plane.js";
 import { buildOtlpMetricsPayload, formatPrometheusMetrics } from "../src/telemetry/otel.js";
 import { formatSiemPayload } from "../src/telemetry/siem.js";
 
@@ -1630,6 +1640,129 @@ max_result_rows = 250
       await new Promise<void>((r) => rateLimitedUpstream.close(() => r()));
       await new Promise<void>((r) => fallbackOpenAi.close(() => r()));
       fs.rmSync(pDir, { recursive: true, force: true });
+    }
+  });
+
+  it("exports signed zero-leak benchmark proof cards, SVG badges, and detects tampering", async () => {
+    const bDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-badge-"));
+    try {
+      const turns = buildSampleSessionTurns();
+      const report = await runReplayBenchmark(turns);
+      const outDir = path.join(bDir, "share");
+      const exported = exportShareArtifacts(report, outDir, {
+        repoLabel: "RitualDev-Lab/ctxguard",
+        secret: "badge-hmac-secret",
+      });
+
+      assert.equal(fs.existsSync(exported.proofPath), true);
+      assert.equal(fs.existsSync(exported.svgPath), true);
+      assert.equal(fs.existsSync(exported.markdownPath), true);
+
+      const svg = fs.readFileSync(exported.svgPath, "utf-8");
+      assert.equal(svg.startsWith("<svg "), true);
+      assert.equal(svg.includes("ctxguard savings"), true);
+
+      const md = fs.readFileSync(exported.markdownPath, "utf-8");
+      assert.equal(md.includes("ctxguard-savings-badge.svg"), true);
+      // Verify zero source code leakage inside anonymized signed proof bundle
+      const proofRaw = fs.readFileSync(exported.proofPath, "utf-8");
+      assert.equal(proofRaw.includes("handler_0"), false);
+
+      assert.equal(verifySignedBenchmarkCard(exported.card, "badge-hmac-secret").valid, true);
+      const tampered = createSignedBenchmarkCard(report, { secret: "badge-hmac-secret" });
+      tampered.token_reduction_pct = 99.9;
+      assert.equal(verifySignedBenchmarkCard(tampered, "badge-hmac-secret").valid, false);
+    } finally {
+      fs.rmSync(bDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enrolls orgs into hosted Control Plane, syncs signed policies & telemetry, and ships Context Debt digests", async () => {
+    let ingestedPayload: Record<string, unknown> | null = null;
+    let slackDigestBody: Record<string, unknown> | null = null;
+
+    const cDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-cloud-"));
+    const localEngine = new CtxGuardEngine(cDir);
+    const orgBundle = signPolicyBundle(
+      "[security]\ndefault_max_tokens = 1400\nenforce_sandbox = true\n",
+      "ritualdev-org",
+      "org-bundle-secret",
+      { team: "platform-ai", scim_group: "eng-ai" },
+    );
+
+    const cpServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const bodyStr = Buffer.concat(chunks).toString("utf-8");
+
+      if (req.url === "/api/v1/telemetry/ingest") {
+        ingestedPayload = JSON.parse(bodyStr) as Record<string, unknown>;
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true }));
+        return;
+      }
+      if (req.url === "/api/v1/policy/bundle.json") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(orgBundle));
+        return;
+      }
+      if (req.url === "/webhooks/slack") {
+        slackDigestBody = JSON.parse(bodyStr) as Record<string, unknown>;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => cpServer.listen(0, "127.0.0.1", () => r()));
+    const cpPort = (cpServer.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${cpPort}`;
+
+    try {
+      const identity = resolveSsoIdentity({
+        ssoSubject: "alice@ritualdev.io",
+        team: "platform-ai",
+      });
+      assert.equal(identity.scim_external_id, "scim:alice@ritualdev.io");
+
+      const enrolled = enrollControlPlane(cDir, {
+        url: baseUrl,
+        org: "ritualdev-org",
+        ssoSubject: "alice@ritualdev.io",
+        team: "platform-ai",
+      });
+      assert.equal(enrolled.org, "ritualdev-org");
+
+      const syncRes = await syncWithControlPlane(cDir, localEngine, {
+        policyUrl: `${baseUrl}/api/v1/policy/bundle.json`,
+        policySecret: "org-bundle-secret",
+        token: "cloud-tok-1",
+      });
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.policy_updated, true);
+      assert.ok(ingestedPayload);
+      assert.equal(ingestedPayload.org, "ritualdev-org");
+
+      // Applied signed org-wide policy overrides default_max_tokens cleanly
+      const updatedPolicy = localEngine.reloadPolicy();
+      assert.equal(updatedPolicy.default_max_tokens, 1400);
+
+      // Context Debt digest ships cleanly to Slack Block Kit & renders GitHub PR markdown
+      const prDigest = buildContextDebtDigest(cDir, "github-pr") as { body: string };
+      assert.equal(prDigest.body.includes("Context Debt Digest"), true);
+      const shipped = await shipContextDebtDigest(`${baseUrl}/webhooks/slack`, cDir, "slack");
+      assert.equal(shipped.ok, true);
+      assert.ok(slackDigestBody);
+      assert.equal(Array.isArray(slackDigestBody.blocks), true);
+
+      // Helm chart contains controlPlane values block
+      const valuesYaml = fs.readFileSync("deploy/helm/ctxguard/values.yaml", "utf-8");
+      assert.equal(valuesYaml.includes("controlPlane:"), true);
+    } finally {
+      localEngine.close();
+      await new Promise<void>((r) => cpServer.close(() => r()));
+      fs.rmSync(cDir, { recursive: true, force: true });
     }
   });
 });

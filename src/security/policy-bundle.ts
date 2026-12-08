@@ -6,6 +6,8 @@ import { parsePolicyToml } from "./policy.js";
 export interface SignedPolicyBundle {
   version: number;
   org: string;
+  team?: string;
+  scim_group?: string;
   issued_at: string;
   policy_toml: string;
   sha256: string;
@@ -27,6 +29,7 @@ export function signPolicyBundle(
   policyToml: string,
   org = "ritualdev-lab",
   secret = process.env.CTXGUARD_POLICY_SECRET ?? DEFAULT_BUNDLE_SECRET,
+  scope?: { team?: string; scim_group?: string },
 ): SignedPolicyBundle {
   const version = 1;
   const issued_at = new Date().toISOString();
@@ -38,6 +41,8 @@ export function signPolicyBundle(
   return {
     version,
     org,
+    ...(scope?.team ? { team: scope.team } : {}),
+    ...(scope?.scim_group ? { scim_group: scope.scim_group } : {}),
     issued_at,
     policy_toml: policyToml,
     sha256,

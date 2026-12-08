@@ -368,3 +368,9 @@ export function distillGoldenTrajectory(
     markdown: mdLines.join("\n"),
   };
 }
+
+export {
+  exportShareArtifacts,
+  createSignedBenchmarkCard,
+  verifySignedBenchmarkCard,
+} from "./share-badge.js";

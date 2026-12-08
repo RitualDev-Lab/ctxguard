@@ -34,6 +34,16 @@ spec:
               value: "{{ .Values.proxy.fastUpstreamUrl }}"
             - name: CTXGUARD_FAST_MODEL
               value: "{{ .Values.proxy.fastModel }}"
+            - name: CTXGUARD_FALLBACK_UPSTREAMS
+              value: "{{ .Values.proxy.fallbackUpstreams }}"
+            - name: CTXGUARD_CONTROL_PLANE_ENABLED
+              value: "{{ .Values.controlPlane.enabled }}"
+            - name: CTXGUARD_CONTROL_PLANE_URL
+              value: "{{ .Values.controlPlane.endpoint }}"
+            - name: CTXGUARD_ORG
+              value: "{{ .Values.controlPlane.org }}"
+            - name: CTXGUARD_TEAM
+              value: "{{ .Values.controlPlane.team }}"
           ports:
             - name: http
               containerPort: {{ .Values.service.port }}
