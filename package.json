@@ -1,7 +1,7 @@
 {
   "name": "@ritualdev-lab/ctxguard",
   "mcpName": "io.github.RitualDev-Lab/ctxguard",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "MCP context proxy cutting AI coding-agent token bloat 70%+ via Tree-sitter AST, KV cache & DLP.",
   "type": "module",
   "main": "dist/index.js",
