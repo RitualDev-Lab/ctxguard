@@ -1,6 +1,6 @@
 {
   "name": "@ritualdev-lab/ctxguard-win32-x64",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Prebuilt Windows x64 native binaries (ctxguard-core.exe & ctxguard-proxy.exe) for @ritualdev-lab/ctxguard",
   "os": ["win32"],
   "cpu": ["x64"],

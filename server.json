@@ -3,7 +3,7 @@
   "name": "io.github.RitualDev-Lab/ctxguard",
   "title": "ctxguard — Enterprise Context Optimization & Security MCP Proxy",
   "description": "Cut coding-agent token bloat 70%+ with AST skeletons, log dedup, secret redaction & cache alignment.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "websiteUrl": "https://github.com/RitualDev-Lab/ctxguard",
   "repository": {
     "url": "https://github.com/RitualDev-Lab/ctxguard",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@ritualdev-lab/ctxguard",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "runtimeHint": "npx",
       "packageArguments": [
         {

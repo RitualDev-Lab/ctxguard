@@ -8,17 +8,12 @@ import { CheckpointManager } from "../core/checkpoint.js";
 import { CtxGuardEngine } from "../core/engine.js";
 import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
 import { PersistentSemanticIndex, type PrefetchCandidate } from "../index/semantic-index.js";
+import { resolveContainedRealPath } from "../security/policy.js";
 import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "./refactor.js";
 import { McpMetaRouter } from "./router.js";
 
 function resolveSafePath(workspaceDir: string, targetPath: string): string {
-  const root = path.resolve(workspaceDir);
-  const resolved = path.resolve(root, targetPath);
-  const rel = path.relative(root, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(`Path escapes workspace boundary: ${targetPath}`);
-  }
-  return resolved;
+  return resolveContainedRealPath(workspaceDir, targetPath);
 }
 
 export function createCtxGuardMcpServer(
@@ -290,20 +285,21 @@ export function createCtxGuardMcpServer(
 
       const cap = max_tokens ?? engine.policy.default_max_tokens ?? 2000;
       const timeout = timeout_ms ?? 30000;
-      // Strictly local re-hydration of <<CTX_SECRET_N>> placeholders inside child shell execution.
-      const localCommand = engine.vault.rehydrateForExec(command, sid).text;
+      // Inject rehydrated secrets strictly via child environment variables instead of shell string interpolation.
+      const preparedExec = engine.vault.prepareShellExec(command, sid, process.env);
 
       const execResult = await new Promise<{ code: number; stdout: string; stderr: string }>(
         (resolve) => {
-          const child = spawn(localCommand, {
+          const child = spawn(preparedExec.command, {
             cwd: workspaceDir,
+            env: preparedExec.env,
             shell: true,
             stdio: ["ignore", "pipe", "pipe"],
           });
           let stdout = "";
           let stderr = "";
           const timer = setTimeout(() => {
-            child.kill();
+            if (!child.killed) child.kill();
           }, timeout);
 
           child.stdout.on("data", (d) => {
@@ -311,6 +307,10 @@ export function createCtxGuardMcpServer(
           });
           child.stderr.on("data", (d) => {
             stderr += d.toString();
+          });
+          child.on("error", (err) => {
+            clearTimeout(timer);
+            resolve({ code: 1, stdout, stderr: `${stderr}\n${err.message}`.trim() });
           });
           child.on("close", (code) => {
             clearTimeout(timer);
@@ -686,6 +686,7 @@ export function createCtxGuardMcpServer(
       await server.connect(transport);
     },
     stop: async () => {
+      await router.close();
       engine.close();
       await server.close();
     },

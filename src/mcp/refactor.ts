@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
+import { WORKSPACE_SKIP_DIRS } from "../core/ignore-dirs.js";
+import { resolveContainedRealPath } from "../security/policy.js";
 
 export type LexRegionKind = "code" | "string" | "comment";
 
@@ -40,17 +42,6 @@ const SOURCE_EXTS = new Set([
   ".go",
 ]);
 
-const SKIP_DIRS = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "target",
-  ".ctxguard",
-  ".next",
-  "__pycache__",
-  ".venv",
-]);
-
 function collectSourceFiles(workspaceDir: string, requestedFiles?: string[]): string[] {
   if (requestedFiles && requestedFiles.length > 0) {
     return requestedFiles.map((f) => f.replace(/\\/g, "/").replace(/^\.\//, ""));
@@ -59,7 +50,7 @@ function collectSourceFiles(workspaceDir: string, requestedFiles?: string[]): st
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
+        if (!WORKSPACE_SKIP_DIRS.has(entry.name)) walk(path.join(dir, entry.name));
         continue;
       }
       if (entry.isFile() && SOURCE_EXTS.has(path.extname(entry.name).toLowerCase())) {
@@ -247,7 +238,12 @@ function runWorkspaceAstRefactor(
   for (const rel of candidateFiles) {
     if (!engine.checkPathPolicy(rel).allowed) continue;
 
-    const abs = path.resolve(workspaceDir, rel);
+    let abs: string;
+    try {
+      abs = resolveContainedRealPath(workspaceDir, rel);
+    } catch {
+      continue;
+    }
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
 
     const raw = fs.readFileSync(abs, "utf-8");
@@ -322,6 +318,92 @@ export function renameSymbolAcrossWorkspace(
   });
 }
 
+const MAX_REGEX_PATTERN_LENGTH = 512;
+
+/**
+ * Validates user-supplied regular expressions against catastrophic backtracking (ReDoS).
+ */
+export function assertSafeRegexPattern(pattern: string, flags?: string): RegExp {
+  if (!pattern || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+    throw new Error(
+      `Regex pattern length must be between 1 and ${MAX_REGEX_PATTERN_LENGTH} characters`,
+    );
+  }
+  const normalizedFlags = flags ?? "g";
+  if (!/^[gimsuydv]*$/.test(normalizedFlags)) {
+    throw new Error(`Invalid regex flags '${normalizedFlags}'`);
+  }
+
+  // Scan top-level and group structures for nested unbounded quantifiers (e.g. (a+)+, (a|aa)+, (.*)*).
+  const groupStack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [];
+  let inCharClass = false;
+  let i = 0;
+
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[" && !inCharClass) {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "]" && inCharClass) {
+      inCharClass = false;
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      i += 1;
+      continue;
+    }
+
+    if (ch === "(") {
+      groupStack.push({ hasQuantifier: false, hasAlternation: false });
+      i += 1;
+      continue;
+    }
+
+    if (ch === "|" && groupStack.length > 0) {
+      groupStack[groupStack.length - 1].hasAlternation = true;
+      i += 1;
+      continue;
+    }
+
+    if (ch === ")") {
+      const closed = groupStack.pop();
+      const next = pattern[i + 1] ?? "";
+      const repeatMatch =
+        next === "+" || next === "*" || /^\{\d*,?\d*\}/.test(pattern.slice(i + 1));
+      if (closed && repeatMatch && (closed.hasQuantifier || closed.hasAlternation)) {
+        throw new Error(
+          `Unsafe regular expression rejected for ReDoS protection (nested quantifier in group): ${pattern}`,
+        );
+      }
+      if (repeatMatch && groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "+" || ch === "*" || (ch === "{" && /^\{\d+,\d*\}/.test(pattern.slice(i)))) {
+      const prev = pattern[i - 1] ?? "";
+      if (prev === "+" || prev === "*" || prev === "}") {
+        throw new Error(`Unsafe stacked quantifier in regex pattern: ${pattern}`);
+      }
+      if (groupStack.length > 0) {
+        groupStack[groupStack.length - 1].hasQuantifier = true;
+      }
+    }
+    i += 1;
+  }
+
+  return new RegExp(pattern, normalizedFlags);
+}
+
 /**
  * Deterministically apply regex search-and-replace scoped strictly to code AST spans
  * (skipping comments and string literals by default).
@@ -338,10 +420,11 @@ export function regexReplaceAstScoped(
     dryRun?: boolean;
   },
 ): RefactorOperationResult {
+  const safeMatcher = assertSafeRegexPattern(opts.pattern, opts.flags);
   return runWorkspaceAstRefactor(workspaceDir, engine, {
     operation: "regex_replace_ast",
     auditTarget: opts.pattern,
-    matcher: new RegExp(opts.pattern, opts.flags ?? "g"),
+    matcher: safeMatcher,
     replacement: opts.replacement,
     files: opts.files,
     includeStrings: opts.includeStrings,

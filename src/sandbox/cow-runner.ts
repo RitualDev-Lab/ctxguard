@@ -1,9 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
+import { WORKSPACE_SKIP_DIRS } from "../core/ignore-dirs.js";
+import { resolveContainedRealPath } from "../security/policy.js";
 
 export interface CowSandboxOptions {
   sessionId?: string;
@@ -15,11 +17,14 @@ export interface CowSandboxOptions {
   applyChanges?: boolean;
 }
 
+export type NetworkIsolationMode = "unrestricted" | "os-namespace" | "env-proxy-best-effort";
+
 export interface CowSandboxResult {
   sandbox_id: string;
   passed: boolean;
   exit_code: number;
   network_isolated: boolean;
+  network_isolation_mode: NetworkIsolationMode;
   patch_applied: boolean;
   changed_files: string[];
   added_files: string[];
@@ -33,19 +38,21 @@ export interface CowSandboxResult {
   blocked_reason?: string;
 }
 
-const SKIP_COPY_DIRS = new Set([
-  "node_modules",
-  ".git",
-  "dist",
-  "target",
-  ".ctxguard",
-  ".next",
-  "__pycache__",
-  ".venv",
-]);
-
 function hashBuffer(buf: Buffer): string {
   return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function supportsLinuxUserNetNamespace(): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    execFileSync("unshare", ["-Urn", "true"], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 1500,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function collectRelativeFiles(rootDir: string): string[] {
@@ -54,7 +61,7 @@ function collectRelativeFiles(rootDir: string): string[] {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        if (!SKIP_COPY_DIRS.has(entry.name)) {
+        if (!WORKSPACE_SKIP_DIRS.has(entry.name)) {
           walk(path.join(dir, entry.name));
         }
         continue;
@@ -92,37 +99,28 @@ function createEphemeralOverlay(
 ): Map<string, { sha256: string; size: number }> {
   const baseline = new Map<string, { sha256: string; size: number }>();
   for (const rel of collectRelativeFiles(workspaceDir)) {
-    // Strip denied_paths (e.g. .env*, .ssh, credentials.json) from the ephemeral sandbox tree.
+    // Strip denied_paths (e.g. .env*, .ssh, credentials.json) and symlinks escaping the root.
     if (!engine.checkPathPolicy(rel).allowed) continue;
-    const src = path.join(workspaceDir, rel);
+    const src = resolveContainedRealPath(workspaceDir, rel);
     const dst = path.join(sandboxDir, rel);
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     const data = fs.readFileSync(src);
     fs.writeFileSync(dst, data);
     baseline.set(rel, { sha256: hashBuffer(data), size: data.length });
   }
-
-  // Expose workspace node_modules read-only/junctioned when present so scripts/tests still run fast.
-  const srcNodeModules = path.join(workspaceDir, "node_modules");
-  const dstNodeModules = path.join(sandboxDir, "node_modules");
-  if (fs.existsSync(srcNodeModules) && !fs.existsSync(dstNodeModules)) {
-    try {
-      fs.symlinkSync(
-        srcNodeModules,
-        dstNodeModules,
-        process.platform === "win32" ? "junction" : "dir",
-      );
-    } catch {
-      // Optional optimization when OS permissions disallow symlinks
-    }
-  }
-
+  // Security: intentionally omit creating a writable symlink/junction to workspace node_modules;
+  // child processes resolve modules via NODE_PATH / .bin in PATH without mutable host directory handles.
   return baseline;
 }
 
 /**
- * Execute a risky shell or test command inside an isolated ephemeral Copy-on-Write overlay
- * governed by unified sandbox/network policies before mutating the developer's workspace.
+ * Execute a risky shell or test command inside an isolated ephemeral Copy-on-Write overlay.
+ *
+ * Isolation guarantees:
+ * - Filesystem: copied workspace snapshot omitting `denied_paths` and without writable `node_modules` junctions.
+ * - Network (`allowNetwork=false`): uses kernel `unshare -Urn` user/network namespaces on Linux when permitted;
+ *   otherwise enforces command-level egress filtering and dead proxy env vars (`env-proxy-best-effort` mode).
+ * - Secrets: resolved via child environment variables (`prepareShellExec`), never inlined into `shell: true` strings.
  */
 export async function runCowSandboxedCommand(
   workspaceDir: string,
@@ -132,6 +130,13 @@ export async function runCowSandboxedCommand(
 ): Promise<CowSandboxResult> {
   const sid = options.sessionId ?? "cow-sandbox";
   const allowNetwork = options.allowNetwork ?? engine.policy.sandbox_allow_network ?? false;
+  const useOsNamespace = !allowNetwork && supportsLinuxUserNetNamespace();
+  const networkIsolationMode: NetworkIsolationMode = allowNetwork
+    ? "unrestricted"
+    : useOsNamespace
+      ? "os-namespace"
+      : "env-proxy-best-effort";
+
   const cmdPolicy = engine.checkCommandPolicy(command);
   if (!cmdPolicy.allowed) {
     engine.recordAudit({
@@ -147,6 +152,7 @@ export async function runCowSandboxedCommand(
       passed: false,
       exit_code: 1,
       network_isolated: !allowNetwork,
+      network_isolation_mode: networkIsolationMode,
       patch_applied: false,
       changed_files: [],
       added_files: [],
@@ -176,6 +182,7 @@ export async function runCowSandboxedCommand(
       passed: false,
       exit_code: 1,
       network_isolated: true,
+      network_isolation_mode: networkIsolationMode,
       patch_applied: false,
       changed_files: [],
       added_files: [],
@@ -195,34 +202,58 @@ export async function runCowSandboxedCommand(
 
   try {
     const baseline = createEphemeralOverlay(workspaceDir, sandboxDir, engine);
-    const localCommand = engine.vault.rehydrateForExec(command, sid).text;
-    const childEnv: NodeJS.ProcessEnv = {
+    const workspaceNodeModules = path.join(workspaceDir, "node_modules");
+    const workspaceBin = path.join(workspaceNodeModules, ".bin");
+    const baseEnv: NodeJS.ProcessEnv = {
       ...process.env,
       CTXGUARD_SANDBOX_ID: sandboxId,
       CTXGUARD_SANDBOX_ISOLATED: "1",
+      CTXGUARD_NETWORK_ISOLATION_MODE: networkIsolationMode,
+      ...(fs.existsSync(workspaceNodeModules)
+        ? {
+            NODE_PATH: process.env.NODE_PATH
+              ? `${workspaceNodeModules}${path.delimiter}${process.env.NODE_PATH}`
+              : workspaceNodeModules,
+          }
+        : {}),
+      ...(fs.existsSync(workspaceBin)
+        ? { PATH: `${workspaceBin}${path.delimiter}${process.env.PATH ?? ""}` }
+        : {}),
       ...(allowNetwork
         ? {}
         : {
             HTTP_PROXY: "http://127.0.0.1:0",
             HTTPS_PROXY: "http://127.0.0.1:0",
             ALL_PROXY: "http://127.0.0.1:0",
+            http_proxy: "http://127.0.0.1:0",
+            https_proxy: "http://127.0.0.1:0",
+            all_proxy: "http://127.0.0.1:0",
             NO_PROXY: "",
+            no_proxy: "",
           }),
     };
 
+    const prepared = engine.vault.prepareShellExec(command, sid, baseEnv);
     const timeout = options.timeoutMs ?? 30000;
     const execRes = await new Promise<{ code: number; stdout: string; stderr: string }>(
       (resolve) => {
-        const child = spawn(localCommand, {
-          cwd: sandboxDir,
-          env: childEnv,
-          shell: true,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        const child = useOsNamespace
+          ? spawn("unshare", ["-Urn", "/bin/sh", "-c", prepared.command], {
+              cwd: sandboxDir,
+              env: prepared.env,
+              shell: false,
+              stdio: ["ignore", "pipe", "pipe"],
+            })
+          : spawn(prepared.command, {
+              cwd: sandboxDir,
+              env: prepared.env,
+              shell: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            });
         let stdout = "";
         let stderr = "";
         const timer = setTimeout(() => {
-          child.kill();
+          if (!child.killed) child.kill();
         }, timeout);
 
         child.stdout.on("data", (d) => {
@@ -230,6 +261,10 @@ export async function runCowSandboxedCommand(
         });
         child.stderr.on("data", (d) => {
           stderr += d.toString();
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          resolve({ code: 1, stdout, stderr: `${stderr}\n${err.message}`.trim() });
         });
         child.on("close", (code) => {
           clearTimeout(timer);
@@ -273,13 +308,15 @@ export async function runCowSandboxedCommand(
     if (shouldApply) {
       for (const rel of [...changedFiles, ...addedFiles]) {
         if (!engine.checkPathPolicy(rel).allowed) continue;
-        const dst = path.join(workspaceDir, rel);
+        const src = resolveContainedRealPath(sandboxDir, rel);
+        const dst = resolveContainedRealPath(workspaceDir, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
-        fs.copyFileSync(path.join(sandboxDir, rel), dst);
+        fs.copyFileSync(src, dst);
       }
       for (const rel of deletedFiles) {
         if (!engine.checkPathPolicy(rel).allowed) continue;
-        fs.rmSync(path.join(workspaceDir, rel), { force: true });
+        const dst = resolveContainedRealPath(workspaceDir, rel);
+        fs.rmSync(dst, { force: true });
       }
     }
 
@@ -309,6 +346,7 @@ export async function runCowSandboxedCommand(
       passed,
       exit_code: execRes.code,
       network_isolated: !allowNetwork,
+      network_isolation_mode: networkIsolationMode,
       patch_applied: shouldApply,
       changed_files: changedFiles,
       added_files: addedFiles,

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveWorkspaceSecret, timingSafeEqualHex } from "./secret.js";
 
 export type AuditSource = "ctxguard" | "agentshield" | "dbshield" | string;
 
@@ -29,7 +30,6 @@ export interface AuditVerifyResult {
 }
 
 const GENESIS_HASH = "0".repeat(64);
-const DEFAULT_AUDIT_KEY = "ctxguard-local-dev-hmac-key";
 
 function computeHmac(secret: string, fields: Omit<AuditEntry, "entry_hmac">): string {
   const parts: Array<string | number> = [
@@ -48,6 +48,9 @@ function computeHmac(secret: string, fields: Omit<AuditEntry, "entry_hmac">): st
   if (fields.source !== undefined) {
     parts.push(fields.source);
   }
+  if (fields.trace_id !== undefined) {
+    parts.push(fields.trace_id);
+  }
   return crypto.createHmac("sha256", secret).update(parts.join("|")).digest("hex");
 }
 
@@ -60,7 +63,7 @@ export class HmacAuditLedger {
 
   constructor(workspaceDir = process.cwd(), secret?: string) {
     this.filePath = path.join(workspaceDir, ".ctxguard", "audit.jsonl");
-    this.secret = secret ?? process.env.CTXGUARD_AUDIT_SECRET ?? DEFAULT_AUDIT_KEY;
+    this.secret = resolveWorkspaceSecret(workspaceDir, secret, "CTXGUARD_AUDIT_SECRET");
   }
 
   private readEntries(): AuditEntry[] {
@@ -137,7 +140,7 @@ export class HmacAuditLedger {
       }
       const { entry_hmac, ...unsigned } = entry;
       const expectedMac = computeHmac(this.secret, unsigned);
-      if (entry_hmac !== expectedMac) {
+      if (!timingSafeEqualHex(expectedMac, entry_hmac)) {
         return {
           valid: false,
           total_entries: entries.length,

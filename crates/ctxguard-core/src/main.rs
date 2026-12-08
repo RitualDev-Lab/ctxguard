@@ -226,16 +226,47 @@ fn main() {
                 let _ = writeln!(out);
             }
             Ok(RpcRequest::VerifyAudit { id, entries, secret }) => {
-                let sec = secret
+                let resolved_secret = secret
                     .or_else(|| std::env::var("CTXGUARD_AUDIT_SECRET").ok())
-                    .unwrap_or_else(|| "ctxguard-local-dev-hmac-key".to_string());
-                let res = verify_chain(sec.as_bytes(), &entries);
-                let resp = RpcResponse {
-                    id,
-                    ok: true,
-                    result: res,
-                };
-                let _ = serde_json::to_writer(&mut out, &resp);
+                    .or_else(|| {
+                        std::fs::read_to_string(Path::new(".ctxguard/.secret"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        let home = std::env::var("CTXGUARD_HOME")
+                            .ok()
+                            .or_else(|| {
+                                std::env::var("HOME")
+                                    .ok()
+                                    .or_else(|| std::env::var("USERPROFILE").ok())
+                                    .map(|h| format!("{h}/.ctxguard"))
+                            })?;
+                        std::fs::read_to_string(Path::new(&home).join(".secret"))
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
+                match resolved_secret {
+                    Some(sec) => {
+                        let res = verify_chain(sec.as_bytes(), &entries);
+                        let resp = RpcResponse {
+                            id,
+                            ok: true,
+                            result: res,
+                        };
+                        let _ = serde_json::to_writer(&mut out, &resp);
+                    }
+                    None => {
+                        let resp = RpcError {
+                            id,
+                            ok: false,
+                            error: "Missing audit HMAC secret (provide secret, set CTXGUARD_AUDIT_SECRET, or initialize .ctxguard/.secret)".to_string(),
+                        };
+                        let _ = serde_json::to_writer(&mut out, &resp);
+                    }
+                }
                 let _ = writeln!(out);
             }
             Err(err) => {

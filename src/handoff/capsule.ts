@@ -7,6 +7,7 @@ import { enforceTokenBudget, estimateTokens } from "../core/ts-fallback.js";
 import { PersistentSemanticIndex, computeWorkspaceStateKey } from "../index/semantic-index.js";
 import { sliceSemanticGitDiff } from "../payload/git-diff.js";
 import { redactSecrets } from "../security/redact.js";
+import { resolveInstallSecret, timingSafeEqualHex } from "../security/secret.js";
 
 export interface HandoffCapsule {
   version: number;
@@ -23,8 +24,6 @@ export interface HandoffCapsule {
   redactions_count: number;
   capsule_hmac: string;
 }
-
-const DEFAULT_HMAC_KEY = "ctxguard-local-dev-hmac-key";
 
 function computeCapsuleHmac(
   unsigned: Omit<HandoffCapsule, "capsule_hmac">,
@@ -130,7 +129,7 @@ export async function createHandoffCapsule(
     }
   }
 
-  const secret = options.secret ?? process.env.CTXGUARD_AUDIT_SECRET ?? DEFAULT_HMAC_KEY;
+  const secret = options.secret ?? resolveInstallSecret("CTXGUARD_AUDIT_SECRET", "handoff-capsule");
   const unsigned: Omit<HandoffCapsule, "capsule_hmac"> = {
     version: 1,
     capsule_id: crypto.randomBytes(6).toString("hex"),
@@ -166,11 +165,11 @@ export async function createHandoffCapsule(
 
 export function verifyHandoffCapsule(
   capsule: HandoffCapsule,
-  secret = process.env.CTXGUARD_AUDIT_SECRET ?? DEFAULT_HMAC_KEY,
+  secret = resolveInstallSecret("CTXGUARD_AUDIT_SECRET", "handoff-capsule"),
 ): { valid: boolean; reason?: string } {
   const { capsule_hmac, ...unsigned } = capsule;
   const expected = computeCapsuleHmac(unsigned, secret);
-  if (capsule_hmac !== expected) {
+  if (!timingSafeEqualHex(expected, capsule_hmac)) {
     return { valid: false, reason: "Capsule HMAC verification failed (tampered or wrong secret)" };
   }
   return { valid: true };

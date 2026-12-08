@@ -157,11 +157,25 @@ function verifyAuditFile(root: string): { valid: boolean; total: number; reason?
   if (!fs.existsSync(auditPath)) {
     return { valid: true, total: 0 };
   }
-  const secret = process.env.CTXGUARD_AUDIT_SECRET ?? "ctxguard-local-dev-hmac-key";
   const lines = fs
     .readFileSync(auditPath, "utf-8")
     .split(/\r?\n/)
     .filter((l) => l.trim().length > 0);
+  if (lines.length === 0) {
+    return { valid: true, total: 0 };
+  }
+
+  const secretPath = path.join(root, ".ctxguard", ".secret");
+  const secret =
+    process.env.CTXGUARD_AUDIT_SECRET?.trim() ||
+    (fs.existsSync(secretPath) ? fs.readFileSync(secretPath, "utf-8").trim() : "");
+  if (!secret) {
+    return {
+      valid: false,
+      total: lines.length,
+      reason: "Missing audit secret (.ctxguard/.secret or CTXGUARD_AUDIT_SECRET)",
+    };
+  }
 
   let expectedPrev = "0".repeat(64);
   for (let i = 0; i < lines.length; i += 1) {
@@ -169,7 +183,7 @@ function verifyAuditFile(root: string): { valid: boolean; total: number; reason?
     if (row.prev_hash !== expectedPrev) {
       return { valid: false, total: lines.length, reason: `prev_hash mismatch at seq ${row.seq}` };
     }
-    const canonical = [
+    const parts: unknown[] = [
       row.seq,
       row.timestamp,
       row.actor,
@@ -181,9 +195,18 @@ function verifyAuditFile(root: string): { valid: boolean; total: number; reason?
       row.raw_tokens,
       row.kept_tokens,
       row.prev_hash,
-    ].join("|");
-    const expectedHmac = crypto.createHmac("sha256", secret).update(canonical).digest("hex");
-    if (row.entry_hmac !== expectedHmac) {
+    ];
+    if (row.source !== undefined) parts.push(row.source);
+    if (row.trace_id !== undefined) parts.push(row.trace_id);
+    const expectedHmac = crypto.createHmac("sha256", secret).update(parts.join("|")).digest("hex");
+    const actualHmac = typeof row.entry_hmac === "string" ? row.entry_hmac : "";
+    if (
+      actualHmac.length !== expectedHmac.length ||
+      !crypto.timingSafeEqual(
+        Buffer.from(actualHmac.toLowerCase(), "utf-8"),
+        Buffer.from(expectedHmac.toLowerCase(), "utf-8"),
+      )
+    ) {
       return { valid: false, total: lines.length, reason: `HMAC mismatch at seq ${row.seq}` };
     }
     expectedPrev = expectedHmac;

@@ -3,11 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { scanHighEntropySecrets } from "./dlp.js";
 import { SECRET_RULES } from "./redact.js";
+import { resolveWorkspaceSecret } from "./secret.js";
 
 export interface VaultPseudonymizeResult {
   text: string;
   vault_tokens_created: number;
   redacted_types: string[];
+}
+
+export interface SafeShellExecPrepared {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  rehydrated_count: number;
+  injected_env_vars: string[];
 }
 
 interface SessionVaultStore {
@@ -16,25 +24,41 @@ interface SessionVaultStore {
   tokenToSecret: Map<string, string>;
 }
 
-const DEFAULT_VAULT_SECRET = "ctxguard-local-dev-hmac-key";
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
 
-function deriveAesKey(secret: string): Buffer {
-  return crypto.createHash("sha256").update(secret).digest();
+export function deriveAesKey(secret: string, salt: Buffer): Buffer {
+  if (salt.length < 16) {
+    throw new Error("Vault KDF salt must be at least 16 bytes");
+  }
+  return crypto.scryptSync(secret, salt, 32, SCRYPT_PARAMS);
 }
 
 /**
  * Session-scoped reversible secret pseudonym vault shared across ctxguard, AgentShield, and DBShield:
- * Swaps sensitive credentials/PII with `<<CTX_SECRET_N>>` toward the LLM, persists encrypted session maps
- * under `.ctxguard/vault/` when a workspace is bound, and re-hydrates strictly locally inside exec/DB calls.
+ * Swaps sensitive credentials/PII with `<<CTX_SECRET_N>>` toward the LLM, persists scrypt + AES-256-GCM
+ * encrypted session maps under `.ctxguard/vault/` (mode 0o600), and supplies secrets strictly out-of-band.
  */
 export class SessionSecretVault {
   private readonly sessions = new Map<string, SessionVaultStore>();
   private readonly vaultDir: string | null;
-  private readonly key: Buffer;
+  private readonly masterSecret: string;
+  public readonly diagnostics: string[] = [];
+  public lastError?: string;
 
   constructor(workspaceDir?: string, secret?: string) {
     this.vaultDir = workspaceDir ? path.join(workspaceDir, ".ctxguard", "vault") : null;
-    this.key = deriveAesKey(secret ?? process.env.CTXGUARD_AUDIT_SECRET ?? DEFAULT_VAULT_SECRET);
+    this.masterSecret = resolveWorkspaceSecret(workspaceDir, secret, "CTXGUARD_AUDIT_SECRET");
+  }
+
+  private recordDiagnostic(message: string): void {
+    this.lastError = message;
+    this.diagnostics.push(message);
+    if (this.diagnostics.length > 50) {
+      this.diagnostics.shift();
+    }
+    if (process.env.CTXGUARD_DEBUG === "1") {
+      process.stderr.write(`[ctxguard:vault] ${message}\n`);
+    }
   }
 
   private sessionFile(sessionId: string): string | null {
@@ -48,13 +72,19 @@ export class SessionSecretVault {
     if (!file || !fs.existsSync(file)) return null;
     try {
       const payload = JSON.parse(fs.readFileSync(file, "utf-8")) as {
+        v?: number;
+        salt?: string;
         iv: string;
         tag: string;
         data: string;
       };
+      if (!payload.salt) {
+        throw new Error("Missing KDF salt in vault payload");
+      }
+      const key = deriveAesKey(this.masterSecret, Buffer.from(payload.salt, "base64"));
       const decipher = crypto.createDecipheriv(
         "aes-256-gcm",
-        this.key,
+        key,
         Buffer.from(payload.iv, "base64"),
       );
       decipher.setAuthTag(Buffer.from(payload.tag, "base64"));
@@ -73,7 +103,9 @@ export class SessionSecretVault {
         secretToToken,
         tokenToSecret,
       };
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.recordDiagnostic(`Failed loading session vault '${sessionId}': ${msg}`);
       return null;
     }
   }
@@ -81,9 +113,11 @@ export class SessionSecretVault {
   private saveToDisk(sessionId: string, store: SessionVaultStore): void {
     const file = this.sessionFile(sessionId);
     if (!file) return;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const salt = crypto.randomBytes(16);
+    const key = deriveAesKey(this.masterSecret, salt);
     const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv("aes-256-gcm", this.key, iv);
+    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
     const body = JSON.stringify({
       nextIndex: store.nextIndex,
       entries: Array.from(store.secretToToken.entries()),
@@ -93,11 +127,14 @@ export class SessionSecretVault {
     fs.writeFileSync(
       file,
       JSON.stringify({
+        v: 2,
+        kdf: "scrypt",
+        salt: salt.toString("base64"),
         iv: iv.toString("base64"),
         tag: tag.toString("base64"),
         data: encrypted.toString("base64"),
       }),
-      "utf-8",
+      { encoding: "utf-8", mode: 0o600 },
     );
   }
 
@@ -223,7 +260,7 @@ export class SessionSecretVault {
   }
 
   /**
-   * Re-hydrates `<<CTX_SECRET_N>>` placeholders strictly for local AgentShield exec or DBShield queries.
+   * Re-hydrates `<<CTX_SECRET_N>>` placeholders directly for local DB queries or non-shell argv.
    */
   rehydrateForExec(
     commandOrInput: string,
@@ -243,6 +280,39 @@ export class SessionSecretVault {
       return tok;
     });
     return { text: resolved, rehydrated_count: count };
+  }
+
+  /**
+   * Resolves `<<CTX_SECRET_N>>` placeholders into child environment variables so plaintext secrets
+   * are NEVER interpolated directly into `shell: true` command strings or process argv.
+   */
+  prepareShellExec(
+    command: string,
+    sessionId = "default",
+    baseEnv: NodeJS.ProcessEnv = process.env,
+    platform: NodeJS.Platform = process.platform,
+  ): SafeShellExecPrepared {
+    const store = this.getStore(sessionId || "default");
+    const env: NodeJS.ProcessEnv = { ...baseEnv };
+    const injected: string[] = [];
+    let count = 0;
+
+    const resolvedCmd = command.replace(/<<CTX_SECRET_(\d+)>>/g, (tok, num: string) => {
+      const real = store.tokenToSecret.get(tok);
+      if (real === undefined) return tok;
+      const envName = `CTXGUARD_SECRET_${num}`;
+      env[envName] = real;
+      if (!injected.includes(envName)) injected.push(envName);
+      count += 1;
+      return platform === "win32" ? `%${envName}%` : `\${${envName}}`;
+    });
+
+    return {
+      command: resolvedCmd,
+      env,
+      rehydrated_count: count,
+      injected_env_vars: injected,
+    };
   }
 
   clearSession(sessionId: string): void {

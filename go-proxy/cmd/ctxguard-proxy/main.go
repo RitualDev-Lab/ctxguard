@@ -3,13 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +58,7 @@ func (b *sseBroker) publish(payload []byte) {
 }
 
 func main() {
-	listenAddr := flag.String("listen", ":4871", "HTTP listen address")
+	listenAddr := flag.String("listen", "127.0.0.1:4871", "HTTP listen address")
 	upstreamRaw := flag.String("upstream", envOr("CTXGUARD_UPSTREAM_URL", "https://api.anthropic.com"), "Upstream LLM API base URL")
 	upstreamsRaw := flag.String("upstreams", envOr("CTXGUARD_UPSTREAM_POOL", ""), "Comma-separated primary KV-cache node URLs for sticky routing")
 	fastUpstream := flag.String("fast-upstream", envOr("CTXGUARD_FAST_UPSTREAM", ""), "Optional fast/cheap upstream URL for summarization/indexing")
@@ -76,11 +80,21 @@ func main() {
 	var fallbackTargets []align.FallbackTarget
 	for _, spec := range strings.Split(*fallbackRaw, ",") {
 		parts := strings.Split(strings.TrimSpace(spec), "|")
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
+			apiKey := ""
+			if len(parts) >= 4 {
+				rawKey := strings.TrimSpace(parts[3])
+				if strings.HasPrefix(rawKey, "env:") {
+					apiKey = strings.TrimSpace(os.Getenv(strings.TrimPrefix(rawKey, "env:")))
+				} else {
+					apiKey = rawKey
+				}
+			}
 			fallbackTargets = append(fallbackTargets, align.FallbackTarget{
 				Provider:    strings.TrimSpace(parts[0]),
 				UpstreamURL: strings.TrimRight(strings.TrimSpace(parts[1]), "/"),
 				Model:       strings.TrimSpace(parts[2]),
+				APIKey:      apiKey,
 			})
 		}
 	}
@@ -92,7 +106,8 @@ func main() {
 
 	registry := align.NewMetricsRegistry(3.0)
 	broker := newSseBroker()
-	auditSecret := envOr("CTXGUARD_AUDIT_SECRET", "ctxguard-local-dev-hmac-key")
+	auditSecret := resolveAuditSecret()
+	maxBodyBytes := resolveMaxBodyBytes()
 	client := &http.Client{Timeout: 120 * time.Second}
 
 	mux := http.NewServeMux()
@@ -151,8 +166,14 @@ func main() {
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "failed reading body", http.StatusBadRequest)
 			return
 		}
@@ -210,6 +231,7 @@ func main() {
 		if len(fallbackTargets) > 0 && parsedDoc != nil && (err != nil || align.IsRetryableFailoverStatus(upRes.StatusCode)) {
 			if upRes != nil {
 				_ = upRes.Body.Close()
+				upRes = nil
 			}
 			canon := align.BuildCanonicalSessionState(sessionID, parsedDoc)
 			for _, fb := range fallbackTargets {
@@ -220,14 +242,26 @@ func main() {
 						fbTarget.Path = strings.TrimRight(fbURL.Path, "/") + fbPath
 						if fbReq, frErr := http.NewRequestWithContext(r.Context(), http.MethodPost, fbTarget.String(), bytes.NewReader(fbBytes)); frErr == nil {
 							fbReq.Header.Set("Content-Type", "application/json")
+							applyFallbackAuthHeaders(fbReq.Header, r.Header, fb)
 							if candRes, cErr := client.Do(fbReq); cErr == nil {
+								if align.IsRetryableFailoverStatus(candRes.StatusCode) {
+									if upRes != nil {
+										_ = upRes.Body.Close()
+									}
+									upRes = candRes
+									err = nil
+									failoverUsed = true
+									failoverProvider = fb.Provider
+									continue
+								}
+								if upRes != nil {
+									_ = upRes.Body.Close()
+								}
 								upRes = candRes
 								err = nil
 								failoverUsed = true
 								failoverProvider = fb.Provider
-								if !align.IsRetryableFailoverStatus(candRes.StatusCode) {
-									break
-								}
+								break
 							}
 						}
 					}
@@ -310,6 +344,46 @@ func envOr(k, fallback string) string {
 	return fallback
 }
 
+func resolveMaxBodyBytes() int64 {
+	const defaultLimit int64 = 10 << 20
+	if raw := strings.TrimSpace(os.Getenv("CTXGUARD_MAX_BODY_BYTES")); raw != "" {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return defaultLimit
+}
+
+func resolveAuditSecret() string {
+	if s := strings.TrimSpace(os.Getenv("CTXGUARD_AUDIT_SECRET")); s != "" {
+		return s
+	}
+	secretPath := filepath.Join(".ctxguard", ".secret")
+	if b, err := os.ReadFile(secretPath); err == nil {
+		if trimmed := strings.TrimSpace(string(b)); trimmed != "" {
+			return trimmed
+		}
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		log.Fatalf("failed to generate CSPRNG audit secret: %v", err)
+	}
+	generated := hex.EncodeToString(buf)
+	if err := os.MkdirAll(filepath.Dir(secretPath), 0o700); err == nil {
+		if f, err := os.OpenFile(secretPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(generated + "\n")
+			_ = f.Close()
+			return generated
+		}
+		if b, err := os.ReadFile(secretPath); err == nil {
+			if trimmed := strings.TrimSpace(string(b)); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return generated
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -317,4 +391,41 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func applyFallbackAuthHeaders(dst, src http.Header, fb align.FallbackTarget) {
+	prov := strings.ToLower(strings.TrimSpace(fb.Provider))
+	if prov == "anthropic" {
+		if key := src.Get("X-Api-Key"); key != "" {
+			dst.Set("X-Api-Key", key)
+		}
+		if ver := src.Get("Anthropic-Version"); ver != "" {
+			dst.Set("Anthropic-Version", ver)
+		}
+	}
+	if auth := src.Get("Authorization"); auth != "" && (prov == "openai" || prov == "ollama") {
+		dst.Set("Authorization", auth)
+	}
+	apiKey := strings.TrimSpace(fb.APIKey)
+	if apiKey == "" {
+		switch prov {
+		case "openai":
+			apiKey = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
+		case "gemini":
+			apiKey = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+		case "anthropic":
+			apiKey = strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY"))
+		}
+	}
+	if apiKey == "" {
+		return
+	}
+	switch prov {
+	case "anthropic":
+		dst.Set("X-Api-Key", apiKey)
+	case "openai", "ollama":
+		dst.Set("Authorization", "Bearer "+apiKey)
+	case "gemini":
+		dst.Set("X-Goog-Api-Key", apiKey)
+	}
 }

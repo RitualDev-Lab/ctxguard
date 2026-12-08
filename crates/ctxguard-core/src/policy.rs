@@ -26,6 +26,9 @@ pub struct CtxGuardPolicy {
     pub max_result_rows: usize,
     pub shared_vault_enabled: bool,
     pub prefix_alignment: bool,
+    pub adaptive_budget: bool,
+    pub max_identical_failures: usize,
+    pub max_session_tokens: usize,
     pub price_per_million_input_usd: f64,
     pub price_per_million_cache_read_usd: f64,
     pub otel_endpoint: Option<String>,
@@ -77,6 +80,9 @@ impl Default for CtxGuardPolicy {
             max_result_rows: 500,
             shared_vault_enabled: true,
             prefix_alignment: true,
+            adaptive_budget: true,
+            max_identical_failures: 5,
+            max_session_tokens: 250_000,
             price_per_million_input_usd: 3.0,
             price_per_million_cache_read_usd: 0.30,
             otel_endpoint: None,
@@ -84,19 +90,123 @@ impl Default for CtxGuardPolicy {
     }
 }
 
-pub fn load_policy_toml(toml_raw: &str) -> CtxGuardPolicy {
-    let mut policy = CtxGuardPolicy::default();
-    for raw_line in toml_raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+fn collect_toml_assignments(toml_raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut bracket_depth: usize = 0;
+
+    let flush = |buf: &mut String, dest: &mut Vec<(String, String)>| {
+        let stmt = buf.trim().to_string();
+        buf.clear();
+        if stmt.is_empty() || stmt.starts_with('[') {
+            return;
+        }
+        if let Some((k, v)) = stmt.split_once('=') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if !key.is_empty() {
+                dest.push((key, val));
+            }
+        }
+    };
+
+    let mut chars = toml_raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_double {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else {
+        if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
             continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
+        }
+        if ch == '#' {
+            while let Some(&next) = chars.peek() {
+                if next == '\n' {
+                    break;
+                }
+                chars.next();
+            }
+            if bracket_depth == 0 {
+                flush(&mut current, &mut out);
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                current.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                current.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                current.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            '\n' => {
+                if bracket_depth == 0 {
+                    flush(&mut current, &mut out);
+                } else {
+                    current.push(' ');
+                }
+            }
+            '\r' => {}
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut out);
+    out
+}
+
+fn unquote_toml_string(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        let mut inner = String::new();
+        let mut chars = s[1..s.len() - 1].chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => inner.push('\n'),
+                    Some('r') => inner.push('\r'),
+                    Some('t') => inner.push('\t'),
+                    Some(other) => inner.push(other),
+                    None => {}
+                }
+            } else {
+                inner.push(ch);
+            }
+        }
+        return inner;
+    }
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        return s[1..s.len() - 1].to_string();
+    }
+    s.to_string()
+}
+
+pub fn load_policy_toml(toml_raw: &str) -> CtxGuardPolicy {
+    let mut policy = CtxGuardPolicy::default();
+    for (key, val) in collect_toml_assignments(toml_raw) {
+        match key.as_str() {
             "redact_secrets" => policy.redact_secrets = val == "true",
             "enforce_sandbox" => policy.enforce_sandbox = val == "true",
             "cow_enabled" => policy.cow_enabled = val == "true",
@@ -108,10 +218,25 @@ pub fn load_policy_toml(toml_raw: &str) -> CtxGuardPolicy {
                     policy.max_result_rows = n;
                 }
             }
-            "blocked_sql_patterns" => policy.blocked_sql_patterns = parse_toml_string_array(val),
-            "pii_mask_columns" => policy.pii_mask_columns = parse_toml_string_array(val),
+            "blocked_sql_patterns" => policy.blocked_sql_patterns = parse_toml_string_array(&val),
+            "pii_mask_columns" => policy.pii_mask_columns = parse_toml_string_array(&val),
             "allow_external_paths" => policy.allow_external_paths = val == "true",
             "prefix_alignment" => policy.prefix_alignment = val == "true",
+            "adaptive_budget" => policy.adaptive_budget = val == "true",
+            "max_identical_failures" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    if n > 0 {
+                        policy.max_identical_failures = n;
+                    }
+                }
+            }
+            "max_session_tokens" => {
+                if let Ok(n) = val.parse::<usize>() {
+                    if n > 0 {
+                        policy.max_session_tokens = n;
+                    }
+                }
+            }
             "default_max_tokens" => {
                 if let Ok(n) = val.parse::<usize>() {
                     policy.default_max_tokens = n;
@@ -128,13 +253,13 @@ pub fn load_policy_toml(toml_raw: &str) -> CtxGuardPolicy {
                 }
             }
             "otel_endpoint" => {
-                let cleaned = val.trim_matches('"').trim_matches('\'');
+                let cleaned = unquote_toml_string(&val);
                 if !cleaned.is_empty() {
-                    policy.otel_endpoint = Some(cleaned.to_string());
+                    policy.otel_endpoint = Some(cleaned);
                 }
             }
-            "denied_paths" => policy.denied_paths = parse_toml_string_array(val),
-            "blocked_commands" => policy.blocked_commands = parse_toml_string_array(val),
+            "denied_paths" => policy.denied_paths = parse_toml_string_array(&val),
+            "blocked_commands" => policy.blocked_commands = parse_toml_string_array(&val),
             _ => {}
         }
     }
@@ -142,11 +267,61 @@ pub fn load_policy_toml(toml_raw: &str) -> CtxGuardPolicy {
 }
 
 fn parse_toml_string_array(val: &str) -> Vec<String> {
-    val.trim_matches(|c| c == '[' || c == ']')
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+    let trimmed = val.trim();
+    let inner = if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    let mut items = Vec::new();
+    let mut token = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if in_double {
+            token.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            token.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                token.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                token.push(ch);
+            }
+            ',' => {
+                let cleaned = unquote_toml_string(&token);
+                token.clear();
+                if !cleaned.is_empty() {
+                    items.push(cleaned);
+                }
+            }
+            _ => token.push(ch),
+        }
+    }
+    let cleaned = unquote_toml_string(&token);
+    if !cleaned.is_empty() {
+        items.push(cleaned);
+    }
+    items
 }
 
 /// Evaluate whether a file path is permitted by workspace boundary and `denied_paths`.
@@ -300,5 +475,49 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
 
         assert!(!evaluate_sql_policy("DROP   TABLE users;", &policy).allowed);
         assert!(evaluate_sql_policy("SELECT id, email FROM users WHERE id = 1", &policy).allowed);
+    }
+
+    #[test]
+    fn parity_fixture_matches_typescript_schema_and_complex_toml() {
+        let parity_toml = r#"
+[security]
+redact_secrets = true # inline boolean comment
+enforce_sandbox = true
+shared_vault_enabled = true
+default_max_tokens = 1800
+
+[sandbox]
+cow_enabled = true # keep enabled
+sandbox_allow_network = false
+allow_external_paths = false
+denied_paths = [".env*", ".ssh", "secrets,prod.json"]
+blocked_commands = [
+  "echo 'a,b'", # comment after item
+  "rm -rf / # literal"
+]
+
+[cache]
+prefix_alignment = true
+adaptive_budget = false
+max_identical_failures = 7
+max_session_tokens = 125000
+"#;
+        let policy = load_policy_toml(parity_toml);
+        assert!(policy.redact_secrets);
+        assert!(policy.enforce_sandbox);
+        assert!(policy.cow_enabled);
+        assert!(!policy.sandbox_allow_network);
+        assert_eq!(policy.default_max_tokens, 1800);
+        assert!(!policy.adaptive_budget);
+        assert_eq!(policy.max_identical_failures, 7);
+        assert_eq!(policy.max_session_tokens, 125_000);
+        assert_eq!(
+            policy.denied_paths,
+            vec![".env*", ".ssh", "secrets,prod.json"]
+        );
+        assert_eq!(
+            policy.blocked_commands,
+            vec!["echo 'a,b'", "rm -rf / # literal"]
+        );
     }
 }

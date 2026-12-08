@@ -1,6 +1,7 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessByStdio, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { estimateTokens } from "../core/ts-fallback.js";
 import { redactSecrets } from "../security/redact.js";
@@ -37,16 +38,188 @@ function tokenizeIntent(text: string): Set<string> {
   );
 }
 
+interface PendingRpc {
+  resolve: (val: string) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+class PooledStdioSession {
+  private readonly child: ChildProcessByStdio<Writable, Readable, Readable>;
+  private readonly pending = new Map<number, PendingRpc>();
+  private nextId = 1;
+  private lineBuf = "";
+  private errText = "";
+  private closed = false;
+  private initPromise: Promise<void> | null = null;
+
+  constructor(
+    private readonly serverCfg: DownstreamServerConfig,
+    private readonly onClosed: () => void,
+    private readonly onDiagnostic?: (message: string) => void,
+  ) {
+    this.child = spawn(serverCfg.command, serverCfg.args, {
+      env: { ...process.env, ...(serverCfg.env ?? {}) },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stderr.on("data", (d) => {
+      this.errText = `${this.errText}${d.toString()}`.slice(-2048);
+    });
+
+    this.child.stdout.on("data", (d) => {
+      this.lineBuf += d.toString();
+      let nlIdx = this.lineBuf.indexOf("\n");
+      while (nlIdx !== -1) {
+        const trimmed = this.lineBuf.slice(0, nlIdx).trim();
+        this.lineBuf = this.lineBuf.slice(nlIdx + 1);
+        nlIdx = this.lineBuf.indexOf("\n");
+        if (!trimmed.startsWith("{")) continue;
+        try {
+          const msg = JSON.parse(trimmed) as { id?: number; result?: unknown; error?: unknown };
+          if (typeof msg.id !== "number") continue;
+          const entry = this.pending.get(msg.id);
+          if (!entry) continue;
+          clearTimeout(entry.timer);
+          this.pending.delete(msg.id);
+          if (msg.error) entry.resolve(JSON.stringify(msg.error));
+          else entry.resolve(JSON.stringify(msg.result ?? {}, null, 2));
+        } catch (err: unknown) {
+          this.onDiagnostic?.(
+            `Ignored malformed JSON-RPC line from '${this.serverCfg.name}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    });
+
+    const failAll = (reason: string) => {
+      if (this.closed) return;
+      this.closed = true;
+      this.onClosed();
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+        this.pending.delete(id);
+      }
+    };
+
+    this.child.stdin.on("error", (err) => {
+      failAll(`Broken stdin pipe to '${this.serverCfg.name}': ${err.message} ${this.errText}`);
+    });
+    this.child.on("error", (err) => {
+      failAll(`Failed launching '${this.serverCfg.name}': ${err.message} ${this.errText}`);
+    });
+    this.child.on("close", (code, signal) => {
+      failAll(
+        `Downstream MCP server '${this.serverCfg.name}' exited prematurely (code=${code ?? "null"}, signal=${signal ?? "none"}): ${this.errText.trim()}`,
+      );
+    });
+  }
+
+  get isAlive(): boolean {
+    return !this.closed && !this.child.killed;
+  }
+
+  private sendRpc(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = 15000,
+  ): Promise<string> {
+    if (this.closed) {
+      return Promise.reject(new Error(`Downstream MCP server '${this.serverCfg.name}' is closed`));
+    }
+    return new Promise((resolve, reject) => {
+      const id = this.nextId;
+      this.nextId += 1;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Downstream MCP server '${this.serverCfg.name}' timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  async ensureInitialized(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.sendRpc("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "ctxguard-router", version: "0.1.0" },
+      }).then(() => {
+        try {
+          if (!this.closed) {
+            this.child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
+            );
+          }
+        } catch (err: unknown) {
+          this.onDiagnostic?.(
+            `Failed sending notifications/initialized to '${this.serverCfg.name}': ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      });
+    }
+    return this.initPromise;
+  }
+
+  async callTool(toolName: string, args: Record<string, unknown>): Promise<string> {
+    await this.ensureInitialized();
+    return this.sendRpc("tools/call", { name: toolName, arguments: args });
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    for (const [id, entry] of this.pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`Downstream MCP server '${this.serverCfg.name}' stopped`));
+      this.pending.delete(id);
+    }
+    if (!this.child.killed) {
+      this.child.kill();
+    }
+  }
+}
+
 /**
  * Phase 6 MCP Meta-Tool Schema Router ("Lazy Schema Proxy").
  * Aggregates downstream MCP tools behind 2 pinned meta-tools (`ctx_find_tool` + `ctx_invoke_tool`)
- * so agents avoid sending 15k–40k tokens/turn of unused JSON schemas.
+ * and pools persistent downstream stdio connections so agents avoid repeated cold spawns.
  */
 export class McpMetaRouter {
   private readonly servers = new Map<string, DownstreamServerConfig>();
   private readonly tools = new Map<string, RoutedToolDescriptor>();
+  private readonly stdioPool = new Map<string, PooledStdioSession>();
+  public readonly diagnostics: string[] = [];
 
   constructor(private readonly engine?: CtxGuardEngine) {}
+
+  private recordDiagnostic(message: string): void {
+    this.diagnostics.push(message);
+    if (this.diagnostics.length > 50) {
+      this.diagnostics.shift();
+    }
+    if (process.env.CTXGUARD_DEBUG === "1") {
+      process.stderr.write(`[ctxguard:router] ${message}\n`);
+    }
+  }
+
+  get pooledSessionCount(): number {
+    return Array.from(this.stdioPool.values()).filter((s) => s.isAlive).length;
+  }
+
+  async close(): Promise<void> {
+    const sessions = Array.from(this.stdioPool.values());
+    this.stdioPool.clear();
+    await Promise.all(sessions.map((s) => s.close()));
+  }
 
   registerServer(config: DownstreamServerConfig): void {
     this.servers.set(config.name, config);
@@ -82,7 +255,10 @@ export class McpMetaRouter {
         count += 1;
       }
       return count;
-    } catch {
+    } catch (err: unknown) {
+      this.recordDiagnostic(
+        `Failed parsing '${cfgPath}': ${err instanceof Error ? err.message : String(err)}`,
+      );
       return 0;
     }
   }
@@ -246,67 +422,20 @@ export class McpMetaRouter {
     toolName: string,
     args: Record<string, unknown>,
   ): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(serverCfg.command, serverCfg.args, {
-        env: { ...process.env, ...(serverCfg.env ?? {}) },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-
-      let buf = "";
-      let errText = "";
-      const timer = setTimeout(() => {
-        child.kill();
-        reject(new Error(`Downstream MCP server '${serverCfg.name}' timed out`));
-      }, 15000);
-
-      child.stderr.on("data", (d) => {
-        errText += d.toString();
-      });
-      child.stdout.on("data", (d) => {
-        buf += d.toString();
-        for (const line of buf.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("{")) continue;
-          try {
-            const msg = JSON.parse(trimmed) as { id?: number; result?: unknown; error?: unknown };
-            if (msg.id === 2) {
-              clearTimeout(timer);
-              child.kill();
-              if (msg.error) resolve(JSON.stringify(msg.error));
-              else resolve(JSON.stringify(msg.result ?? {}, null, 2));
-              return;
-            }
-          } catch {
-            // Partial JSON line.
+    const poolKey = `${serverCfg.name}::${serverCfg.command}::${JSON.stringify(serverCfg.args)}`;
+    let session = this.stdioPool.get(poolKey);
+    if (!session || !session.isAlive) {
+      session = new PooledStdioSession(
+        serverCfg,
+        () => {
+          if (this.stdioPool.get(poolKey) === session) {
+            this.stdioPool.delete(poolKey);
           }
-        }
-      });
-
-      child.on("error", (err) => {
-        clearTimeout(timer);
-        reject(new Error(`Failed launching '${serverCfg.name}': ${err.message} ${errText}`));
-      });
-
-      child.stdin.write(
-        `${JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            protocolVersion: "2024-11-05",
-            capabilities: {},
-            clientInfo: { name: "ctxguard-router", version: "0.1.0" },
-          },
-        })}\n`,
+        },
+        (msg) => this.recordDiagnostic(msg),
       );
-      child.stdin.write(
-        `${JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: toolName, arguments: args },
-        })}\n`,
-      );
-    });
+      this.stdioPool.set(poolKey, session);
+    }
+    return session.callTool(toolName, args);
   }
 }
