@@ -46,6 +46,20 @@ export interface ImpactReport {
   affected_files: string[];
 }
 
+export interface DependencyPathResult {
+  from: string;
+  to: string;
+  found: boolean;
+  hops: number;
+  chain: Array<{ symbol: string; file: string; line: number }>;
+}
+
+export interface PrefetchCandidate {
+  file: string;
+  reason: string;
+  score: number;
+}
+
 const INDEXABLE_EXTS = new Set([
   ".ts",
   ".tsx",
@@ -459,5 +473,228 @@ export class PersistentSemanticIndex {
     fs.mkdirSync(path.dirname(this.jsonPath), { recursive: true });
     fs.writeFileSync(this.jsonPath, JSON.stringify(data, null, 2), "utf-8");
     return data;
+  }
+
+  private resolveImportedRelPath(
+    fromFile: string,
+    importLine: string,
+    knownFiles: Set<string>,
+  ): string | null {
+    const specMatch = /['"]([^'"]+)['"]/.exec(importLine);
+    if (!specMatch) return null;
+    const spec = specMatch[1];
+    if (!spec.startsWith(".")) return null;
+    const baseDir = path.posix.dirname(fromFile.replace(/\\/g, "/"));
+    const joined = path.posix.normalize(path.posix.join(baseDir, spec));
+    const bare = joined.replace(/\.(js|jsx|mjs|cjs)$/i, "");
+    const candidates = [
+      joined,
+      `${bare}.ts`,
+      `${bare}.tsx`,
+      `${bare}.js`,
+      `${bare}.jsx`,
+      `${bare}/index.ts`,
+      `${bare}/index.js`,
+      `${bare}.py`,
+    ];
+    for (const c of candidates) {
+      if (knownFiles.has(c)) return c;
+    }
+    return null;
+  }
+
+  /**
+   * Predict top 2-3 related dependency/caller files for speculative bundling when reading `targetFile`.
+   */
+  async predictRelatedFiles(targetFile: string, limit = 3): Promise<PrefetchCandidate[]> {
+    const snap = await this.refresh();
+    const normTarget = targetFile.replace(/\\/g, "/").replace(/^\.\//, "");
+    const knownFiles = new Set(Object.keys(snap.files));
+    const targetRec = snap.files[normTarget];
+    if (!targetRec) return [];
+
+    const scores = new Map<string, { score: number; reasons: Set<string> }>();
+    const bump = (file: string, pts: number, reason: string) => {
+      if (!file || file === normTarget || !knownFiles.has(file)) return;
+      const cur = scores.get(file) ?? { score: 0, reasons: new Set<string>() };
+      cur.score += pts;
+      cur.reasons.add(reason);
+      scores.set(file, cur);
+    };
+
+    // Outgoing relative imports
+    for (const imp of targetRec.imports) {
+      const resolved = this.resolveImportedRelPath(normTarget, imp, knownFiles);
+      if (resolved) bump(resolved, 3, "direct import");
+    }
+
+    // Cross-file symbol calls (both callees and callers of symbols defined in targetFile)
+    const exportedNames = new Set(targetRec.symbols.map((s) => s.name));
+    const outgoingCalls = new Set(targetRec.symbols.flatMap((s) => s.calls));
+    for (const [rel, rec] of Object.entries(snap.files)) {
+      if (rel === normTarget) continue;
+      for (const imp of rec.imports) {
+        if (this.resolveImportedRelPath(rel, imp, knownFiles) === normTarget) {
+          bump(rel, 2, "imports target");
+        }
+      }
+      for (const sym of rec.symbols) {
+        if (outgoingCalls.has(sym.name)) {
+          bump(rel, 4, `defines callee ${sym.name}`);
+        }
+        for (const call of sym.calls) {
+          if (exportedNames.has(call)) {
+            bump(rel, 3, `calls ${call}`);
+          }
+        }
+      }
+    }
+
+    return Array.from(scores.entries())
+      .map(([file, info]) => ({
+        file,
+        score: info.score,
+        reason: Array.from(info.reasons).slice(0, 2).join(", "),
+      }))
+      .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+      .slice(0, Math.max(1, limit));
+  }
+
+  /**
+   * Predict culprit/related source files from an error or compiler stack trace.
+   */
+  async predictRelatedFilesForTrace(traceText: string, limit = 3): Promise<PrefetchCandidate[]> {
+    const snap = await this.refresh();
+    const knownFiles = new Set(Object.keys(snap.files));
+    const scores = new Map<string, { score: number; reasons: Set<string> }>();
+    const bump = (file: string, pts: number, reason: string) => {
+      if (!knownFiles.has(file)) return;
+      const cur = scores.get(file) ?? { score: 0, reasons: new Set<string>() };
+      cur.score += pts;
+      cur.reasons.add(reason);
+      scores.set(file, cur);
+    };
+
+    const filePathRe =
+      /([A-Za-z0-9_./\\-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|rs|go))(?::(\d+)|\s+line\s+(\d+))/gi;
+    let m = filePathRe.exec(traceText);
+    while (m) {
+      const rawFile = m[1].replace(/\\/g, "/").replace(/^\.\//, "");
+      const matched = knownFiles.has(rawFile)
+        ? rawFile
+        : Array.from(knownFiles).find((f) => rawFile.endsWith(`/${f}`) || f.endsWith(rawFile));
+      if (matched) {
+        bump(matched, 6, "mentioned in error trace");
+      }
+      m = filePathRe.exec(traceText);
+    }
+
+    // Also match exact indexed symbol names appearing inside error messages
+    for (const [rel, rec] of Object.entries(snap.files)) {
+      for (const sym of rec.symbols) {
+        if (sym.name.length >= 4 && new RegExp(`\\b${sym.name}\\b`).test(traceText)) {
+          bump(rel, 4, `symbol ${sym.name} in trace`);
+          const callers = await this.findCallers(sym.name);
+          for (const caller of callers.slice(0, 2)) {
+            bump(caller.file, 2, `caller of ${sym.name}`);
+          }
+        }
+      }
+    }
+
+    return Array.from(scores.entries())
+      .map(([file, info]) => ({
+        file,
+        score: info.score,
+        reason: Array.from(info.reasons).slice(0, 2).join(", "),
+      }))
+      .sort((a, b) => b.score - a.score || a.file.localeCompare(b.file))
+      .slice(0, Math.max(1, limit));
+  }
+
+  /**
+   * Compute shortest call/dependency path between two indexed symbols or files via BFS.
+   */
+  async findDependencyPath(fromSymbol: string, toSymbol: string): Promise<DependencyPathResult> {
+    const snap = await this.refresh();
+    const symInfo = new Map<string, { file: string; line: number }>();
+    const graph = new Map<string, Set<string>>();
+    const allSyms: IndexedSymbol[] = [];
+
+    for (const rec of Object.values(snap.files)) {
+      for (const sym of rec.symbols) {
+        allSyms.push(sym);
+        if (!symInfo.has(sym.name)) {
+          symInfo.set(sym.name, { file: sym.file, line: sym.start_line });
+        }
+        const edges = graph.get(sym.name) ?? new Set<string>();
+        for (const callee of sym.calls) {
+          edges.add(callee);
+        }
+        graph.set(sym.name, edges);
+      }
+    }
+
+    const allCallees = new Set<string>();
+    for (const s of allSyms) {
+      for (const c of s.calls) allCallees.add(c);
+    }
+
+    // Support symbol names (defined or called) and file path endpoints
+    const expandEndpoint = (q: string): string[] => {
+      if (symInfo.has(q) || allCallees.has(q)) return [q];
+      const norm = q.replace(/\\/g, "/").replace(/^\.\//, "");
+      return allSyms
+        .filter((s) => s.file === norm || s.file.endsWith(`/${norm}`))
+        .map((s) => s.name);
+    };
+
+    const starts = expandEndpoint(fromSymbol);
+    const targets = new Set(expandEndpoint(toSymbol));
+    if (starts.length === 0 || targets.size === 0) {
+      return { from: fromSymbol, to: toSymbol, found: false, hops: 0, chain: [] };
+    }
+
+    const queue: string[] = [...starts];
+    const parent = new Map<string, string | null>();
+    for (const s of starts) parent.set(s, null);
+
+    let hitTarget: string | null = starts.find((s) => targets.has(s)) ?? null;
+    while (!hitTarget && queue.length > 0) {
+      const cur = queue.shift() as string;
+      for (const next of graph.get(cur) ?? []) {
+        if (!parent.has(next)) {
+          parent.set(next, cur);
+          if (targets.has(next)) {
+            hitTarget = next;
+            break;
+          }
+          queue.push(next);
+        }
+      }
+    }
+
+    if (!hitTarget) {
+      return { from: fromSymbol, to: toSymbol, found: false, hops: 0, chain: [] };
+    }
+
+    const chainNames: string[] = [];
+    let walk: string | null | undefined = hitTarget;
+    while (walk) {
+      chainNames.push(walk);
+      walk = parent.get(walk);
+    }
+    chainNames.reverse();
+
+    return {
+      from: fromSymbol,
+      to: toSymbol,
+      found: true,
+      hops: Math.max(0, chainNames.length - 1),
+      chain: chainNames.map((name) => {
+        const meta = symInfo.get(name) ?? { file: "external", line: 0 };
+        return { symbol: name, file: meta.file, line: meta.line };
+      }),
+    };
   }
 }

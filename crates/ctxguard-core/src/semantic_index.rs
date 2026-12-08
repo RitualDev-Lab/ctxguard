@@ -1,6 +1,6 @@
 use crate::ast::AstLanguage;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +34,14 @@ pub struct ImpactSummary {
     pub direct_callers: Vec<CallerHit>,
     pub affected_files: Vec<String>,
     pub transitive_symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DependencyChain {
+    pub from: String,
+    pub to: String,
+    pub found: bool,
+    pub chain: Vec<String>,
 }
 
 /// Extract Tree-sitter AST symbols, imports, and outgoing call names for a single file.
@@ -244,6 +252,102 @@ pub fn analyze_symbol_impact(all_symbols: &[SymbolEntry], target: &str) -> Impac
     }
 }
 
+/// Find the shortest call path from `from` symbol to `to` symbol via BFS.
+pub fn find_dependency_path(all_symbols: &[SymbolEntry], from: &str, to: &str) -> DependencyChain {
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for sym in all_symbols {
+        adj.entry(sym.name.clone())
+            .or_default()
+            .extend(sym.calls.clone());
+    }
+
+    let mut queue = VecDeque::new();
+    let mut parent: BTreeMap<String, Option<String>> = BTreeMap::new();
+    queue.push_back(from.to_string());
+    parent.insert(from.to_string(), None);
+
+    let mut found = from == to;
+    while !found {
+        let Some(cur) = queue.pop_front() else {
+            break;
+        };
+        if let Some(neighbors) = adj.get(&cur) {
+            for next in neighbors {
+                if !parent.contains_key(next) {
+                    parent.insert(next.clone(), Some(cur.clone()));
+                    if next == to {
+                        found = true;
+                        break;
+                    }
+                    queue.push_back(next.clone());
+                }
+            }
+        }
+    }
+
+    if !found {
+        return DependencyChain {
+            from: from.to_string(),
+            to: to.to_string(),
+            found: false,
+            chain: Vec::new(),
+        };
+    }
+
+    let mut chain = Vec::new();
+    let mut cur = Some(to.to_string());
+    while let Some(name) = cur {
+        chain.push(name.clone());
+        cur = parent.get(&name).and_then(|p| p.clone());
+    }
+    chain.reverse();
+
+    DependencyChain {
+        from: from.to_string(),
+        to: to.to_string(),
+        found: true,
+        chain,
+    }
+}
+
+/// Suggest top `limit` related caller/callee files for speculative pre-fetching around `target_file`.
+pub fn suggest_prefetch_files(
+    all_symbols: &[SymbolEntry],
+    target_file: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut exported = BTreeSet::new();
+    let mut outgoing = BTreeSet::new();
+    for sym in all_symbols.iter().filter(|s| s.file == target_file) {
+        exported.insert(sym.name.as_str());
+        for callee in &sym.calls {
+            outgoing.insert(callee.as_str());
+        }
+    }
+
+    let mut scores: BTreeMap<String, usize> = BTreeMap::new();
+    for sym in all_symbols.iter().filter(|s| s.file != target_file) {
+        let mut pts = 0;
+        if outgoing.contains(sym.name.as_str()) {
+            pts += 4;
+        }
+        if sym.calls.iter().any(|c| exported.contains(c.as_str())) {
+            pts += 3;
+        }
+        if pts > 0 {
+            *scores.entry(sym.file.clone()).or_insert(0) += pts;
+        }
+    }
+
+    let mut ranked: Vec<(String, usize)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .take(limit.max(1))
+        .map(|(file, _)| file)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +372,19 @@ mod tests {
         assert_eq!(impact.direct_callers.len(), 1);
         assert_eq!(impact.direct_callers[0].caller_symbol, "handleRequest");
         assert_eq!(impact.affected_files, vec!["src/handler.ts".to_string()]);
+
+        let chain = find_dependency_path(&all, "handleRequest", "lookup");
+        assert!(chain.found);
+        assert_eq!(
+            chain.chain,
+            vec![
+                "handleRequest".to_string(),
+                "verifyToken".to_string(),
+                "lookup".to_string()
+            ]
+        );
+
+        let prefetch = suggest_prefetch_files(&all, "src/auth.ts", 2);
+        assert_eq!(prefetch, vec!["src/handler.ts".to_string()]);
     }
 }

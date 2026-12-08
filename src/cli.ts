@@ -9,6 +9,7 @@ import {
   parseJsonlSession,
   runReplayBenchmark,
 } from "./bench/runner.js";
+import { CheckpointManager } from "./core/checkpoint.js";
 import { CtxGuardEngine } from "./core/engine.js";
 import { formatDoctorReport, runDoctor } from "./doctor/checks.js";
 import {
@@ -24,6 +25,7 @@ import {
   discoverAndWireFleet,
   formatFleetReport,
 } from "./integrations/fleet.js";
+import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "./mcp/refactor.js";
 import { createCtxGuardMcpServer } from "./mcp/server.js";
 import { startLlmProxy } from "./proxy/llm-proxy.js";
 import {
@@ -56,6 +58,9 @@ COMMANDS:
   gate [opts]               Run CI log compactor + blob & ctxguard.toml policy gate
   index [opts]              Build/refresh commit-keyed Semantic Repo Index (or --export/--import bundle)
   symbol <name> [opts]      Query symbol definitions, callers (--callers), or impact (--impact)
+  path <from> <to>          Trace shortest call/import chain between two symbols or files
+  refactor <op> [opts]      Run deterministic AST-scoped 'rename <old> <new>' or 'regex <pat> <rep>'
+  checkpoint <action>       Manage Plan-and-Verify snapshots (create | diff | rollback | list)
   handoff [opts]            Emit or --verify HMAC-signed Sub-Agent Context Handoff Capsule
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
   skill [opts]              Generate repo-tailored SKILL.md for coding agents
@@ -448,6 +453,59 @@ async function main(): Promise<void> {
         } else {
           const defs = await idx.findSymbol(symName);
           console.log(JSON.stringify(defs, null, 2));
+        }
+        break;
+      }
+      case "path": {
+        const from = args[1];
+        const to = args[2];
+        if (!from || !to) {
+          console.error("Usage: ctxguard path <from> <to>");
+          process.exit(1);
+        }
+        const idx = new PersistentSemanticIndex(process.cwd());
+        const chain = await idx.findDependencyPath(from, to);
+        console.log(JSON.stringify(chain, null, 2));
+        if (!chain.found) process.exit(1);
+        break;
+      }
+      case "refactor": {
+        const sub = args[1];
+        const dryRun = args.includes("--dry-run");
+        if (sub === "rename" && args[2] && args[3]) {
+          const res = renameSymbolAcrossWorkspace(process.cwd(), engine, {
+            oldName: args[2],
+            newName: args[3],
+            dryRun,
+          });
+          console.log(JSON.stringify(res, null, 2));
+        } else if (sub === "regex" && args[2] && args[3]) {
+          const res = regexReplaceAstScoped(process.cwd(), engine, {
+            pattern: args[2],
+            replacement: args[3],
+            dryRun,
+          });
+          console.log(JSON.stringify(res, null, 2));
+        } else {
+          console.error(
+            "Usage: ctxguard refactor <rename <old> <new> | regex <pat> <rep>> [--dry-run]",
+          );
+          process.exit(1);
+        }
+        break;
+      }
+      case "checkpoint": {
+        const action = args[1] ?? "list";
+        const mgr = new CheckpointManager(process.cwd());
+        if (action === "create") {
+          console.log(JSON.stringify(mgr.create(getFlagValue(args, "--label") ?? "cli"), null, 2));
+        } else if (action === "diff") {
+          const d = mgr.diff(getFlagValue(args, "--id"));
+          console.log(JSON.stringify(d, null, 2));
+        } else if (action === "rollback") {
+          console.log(JSON.stringify(mgr.rollback(getFlagValue(args, "--id")), null, 2));
+        } else {
+          console.log(JSON.stringify(mgr.list(), null, 2));
         }
         break;
       }
