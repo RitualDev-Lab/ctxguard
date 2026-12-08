@@ -1,7 +1,7 @@
 {
   "name": "@ritualdev-lab/ctxguard",
   "mcpName": "io.github.RitualDev-Lab/ctxguard",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Smart MCP Context & Shell Proxy reducing coding-agent cache-read token bloat via Tree-sitter AST skeletons, log deduplication, token budgeting, and SHA-256 session diff caching.",
   "type": "module",
   "main": "dist/index.js",
