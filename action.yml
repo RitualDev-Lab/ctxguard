@@ -1,5 +1,5 @@
 name: "CtxGuard CI Log Compactor & Context Gate"
-description: "Compacts noisy failing CI logs into high-signal PR comments and gates PRs introducing oversized unindexed blobs or ctxguard.toml policy violations."
+description: "Compacts failing CI logs into PR comments and gates oversized blobs or ctxguard.toml policy violations."
 author: "RitualDev Lab"
 
 branding:

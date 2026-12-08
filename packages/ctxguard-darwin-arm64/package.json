@@ -1,6 +1,6 @@
 {
   "name": "@ritualdev-lab/ctxguard-darwin-arm64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Prebuilt macOS arm64 native binaries (ctxguard-core & ctxguard-proxy) for @ritualdev-lab/ctxguard",
   "os": ["darwin"],
   "cpu": ["arm64"],
