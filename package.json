@@ -9,7 +9,7 @@
   "bin": {
     "ctxguard": "dist/cli.js"
   },
-  "files": ["dist", "README.md", "LICENSE", "SKILL.md"],
+  "files": ["dist", "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "SKILL.md"],
   "publishConfig": {
     "access": "public"
   },
