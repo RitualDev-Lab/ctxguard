@@ -1,3 +1,5 @@
+import { stripTrailingSlashes } from "../utils/string.js";
+
 export interface StickyRouterConfig {
   primaryPool: string[];
   fastUpstreamUrl?: string;
@@ -28,7 +30,7 @@ export function fnv1aHash(input: string): number {
  * Picks a deterministic sticky upstream node from `pool` for a given `sessionId`.
  */
 export function pickStickyUpstream(sessionId: string, pool: string[]): string {
-  const cleaned = pool.map((u) => u.trim().replace(/\/+$/, "")).filter(Boolean);
+  const cleaned = pool.map((u) => stripTrailingSlashes(u.trim())).filter(Boolean);
   if (cleaned.length === 0) return "https://api.anthropic.com";
   if (cleaned.length === 1) return cleaned[0];
   const idx = fnv1aHash(sessionId || "default") % cleaned.length;
@@ -71,7 +73,9 @@ export function resolveCacheAwareRoute(
   const tierHeaderRaw = headers["x-ctxguard-tier"];
   const tierHeader = typeof tierHeaderRaw === "string" ? tierHeaderRaw.trim().toLowerCase() : "";
 
-  const fastBase = config.fastUpstreamUrl?.trim().replace(/\/+$/, "");
+  const fastBase = config.fastUpstreamUrl
+    ? stripTrailingSlashes(config.fastUpstreamUrl.trim())
+    : undefined;
 
   const metaTier =
     body && typeof body.metadata === "object" && body.metadata !== null

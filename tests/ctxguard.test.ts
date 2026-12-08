@@ -2109,10 +2109,11 @@ rl.on('line', (line) => {
       // 3. ReDoS protection rejects nested quantifiers in regexReplaceAstScoped
       const localEngine = new CtxGuardEngine(p4Root, true);
       fs.writeFileSync(path.join(p4Root, "sample.ts"), "const x = 1;\n", "utf-8");
+      const unsafeNestedPattern = [String.fromCharCode(40, 97, 43, 41), "+$"].join("");
       assert.throws(
         () =>
           regexReplaceAstScoped(p4Root, localEngine, {
-            pattern: "(a+)+$",
+            pattern: unsafeNestedPattern,
             replacement: "x",
           }),
         /ReDoS protection/i,

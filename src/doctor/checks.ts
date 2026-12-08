@@ -7,6 +7,7 @@ import {
   platformPackageName,
 } from "../core/engine.js";
 import { discoverAndWireFleet } from "../integrations/fleet.js";
+import { stripTrailingSlashes } from "../utils/string.js";
 
 export interface DoctorCheckItem {
   name: string;
@@ -26,7 +27,7 @@ export interface DoctorReport {
 
 async function pingLocalProxy(url: string): Promise<boolean> {
   try {
-    const res = await fetch(`${url.replace(/\/+$/, "")}/healthz`, {
+    const res = await fetch(`${stripTrailingSlashes(url)}/healthz`, {
       signal: AbortSignal.timeout(1000),
     });
     return res.ok;

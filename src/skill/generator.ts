@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { GoldenTrajectoryPlaybook } from "../bench/runner.js";
+import { stripEdgeDashes } from "../utils/string.js";
 
 const PLAYBOOK_START = "<!-- ctxguard:golden-trajectory:start -->";
 const PLAYBOOK_END = "<!-- ctxguard:golden-trajectory:end -->";
@@ -94,7 +95,7 @@ export function inspectWorkspace(workspaceDir = process.cwd()): DetectedWorkspac
  */
 export function generateSkillMarkdown(workspaceDir = process.cwd()): string {
   const profile = inspectWorkspace(workspaceDir);
-  const safeSkillName = `${profile.projectName.replace(/[^a-zA-Z0-9_-]/g, "-").replace(/^-+|-+$/g, "") || "workspace"}-ctxguard`;
+  const safeSkillName = `${stripEdgeDashes(profile.projectName.replace(/[^a-zA-Z0-9_-]/g, "-")) || "workspace"}-ctxguard`;
 
   const lines: string[] = [
     "---",
