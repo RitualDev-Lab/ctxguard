@@ -26,7 +26,7 @@ In multi-turn coding loops (Claude Code, Cursor, Windsurf, Antigravity), dumping
 
 | Layer | Technology | Capabilities |
 | :--- | :--- | :--- |
-| **Native Core (`crates/ctxguard-core`)** | **Rust** | `tree-sitter` AST skeletons (TS, TSX, JS, Python, Rust, Go), `tiktoken-rs` hard token caps, ANSI/test-noise stripping + log dedup, JSON structural folding, SHA-256 session diff cache, secret redaction, TOML sandbox policy, HMAC-SHA256 audit chain. |
+| **Native Core (`crates/ctxguard-core`)** | **Rust** | `tree-sitter` AST skeletons (TS, TSX, JS, Python, Rust, Go, Java, C, C++, C#, SQL, Ruby, PHP), `tiktoken-rs` hard token caps, ANSI/test-noise stripping + log dedup, JSON structural folding, SHA-256 session diff cache, secret redaction, TOML sandbox policy, HMAC-SHA256 audit chain. |
 | **LLM Reverse Proxy (`go-proxy/`, `src/proxy/`)** | **Go + TypeScript** | Anthropic `/v1/messages` & OpenAI `/v1/chat/completions` proxy with deterministic tool sorting, `cache_control: { type: "ephemeral" }` breakpoint injection, oversized `tool_result` folding, `/metrics` (Prometheus), `/api/stats` (multi-user OTel), OTLP export, and `/dashboard` web UI. |
 | **CLI, MCP Server & Hooks (`src/`)** | **TypeScript** | `wrap`, `read`, `compact`, `mcp`, `proxy`, `dashboard`, `skill`, `audit verify`, `policy check`, `init --policy`, `stats`, Claude Code `settings.json` hooks. |
 | **Ecosystem (`vscode-extension/`, `sdks/python/`)** | **VS Code + Python** | Live status bar + Webview telemetry panel in VS Code (`vscode-ctxguard`), repo-stack `SKILL.md` generator, zero-dependency Python SDK (`pip install ritualdev-ctxguard`), and multi-arch binary release workflows. |

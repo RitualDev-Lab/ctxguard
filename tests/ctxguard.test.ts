@@ -2289,4 +2289,60 @@ rl.on('line', (line) => {
       fs.rmSync(wsDir, { recursive: true, force: true });
     }
   });
+
+  it("indexes and skeletons polyglot files (.java, .cpp, .cs, .sql, .rb, .php)", async () => {
+    const polyDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-polyglot-"));
+    try {
+      const javaSrc = [
+        "package demo;",
+        "public class BillingService {",
+        "  public int computeTotal(int x) {",
+        "    int a = x + 1;",
+        "    int b = a + 2;",
+        "    int c = b + 3;",
+        "    return c;",
+        "  }",
+        "}",
+        ...Array.from({ length: 60 }, (_, i) => `// spacer line ${i}`),
+      ].join("\n");
+      fs.writeFileSync(path.join(polyDir, "BillingService.java"), javaSrc, "utf-8");
+      fs.writeFileSync(
+        path.join(polyDir, "Engine.cpp"),
+        "#include <vector>\nclass Engine {\npublic:\n  int run() { return 1; }\n};\n",
+        "utf-8",
+      );
+      fs.writeFileSync(
+        path.join(polyDir, "Schema.sql"),
+        "CREATE TABLE sessions (\n  id TEXT PRIMARY KEY,\n  created_at TIMESTAMP\n);\n",
+        "utf-8",
+      );
+
+      const idx = new PersistentSemanticIndex(polyDir);
+      const snap = await idx.refresh(true);
+      assert.ok(snap.files["BillingService.java"]);
+      assert.ok(snap.files["Engine.cpp"]);
+      assert.ok(snap.files["Schema.sql"]);
+      assert.equal(
+        snap.files["BillingService.java"].symbols.some((s) => s.name === "BillingService"),
+        true,
+      );
+      assert.equal(
+        snap.files["Engine.cpp"].symbols.some((s) => s.name === "Engine"),
+        true,
+      );
+      assert.equal(
+        snap.files["Schema.sql"].symbols.some((s) => s.name === "sessions"),
+        true,
+      );
+
+      const fallbackEngine = new CtxGuardEngine(polyDir, true);
+      const outlined = await fallbackEngine.readFile("BillingService.java", javaSrc, {
+        sessionId: "poly-1",
+      });
+      assert.equal(outlined.mode, "ast_skeleton");
+      fallbackEngine.close();
+    } finally {
+      fs.rmSync(polyDir, { recursive: true, force: true });
+    }
+  });
 });

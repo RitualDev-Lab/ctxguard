@@ -247,6 +247,19 @@ const CODE_EXTS = new Set([
   ".pyi",
   ".rs",
   ".go",
+  ".java",
+  ".c",
+  ".h",
+  ".cpp",
+  ".cc",
+  ".cxx",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".cs",
+  ".sql",
+  ".rb",
+  ".php",
 ]);
 
 export function isCodeFile(filePath: string): boolean {

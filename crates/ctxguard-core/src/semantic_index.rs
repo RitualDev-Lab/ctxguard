@@ -106,13 +106,34 @@ fn first_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
             return Some(s);
         }
     }
+    if let Some(decl_node) = node.child_by_field_name("declarator") {
+        if let Some(nested) = first_identifier(decl_node, src) {
+            return Some(nested);
+        }
+    }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         let k = child.kind();
-        if k == "identifier" || k == "type_identifier" || k == "property_identifier" {
+        if k == "identifier"
+            || k == "type_identifier"
+            || k == "property_identifier"
+            || k == "field_identifier"
+            || k == "constant"
+            || k == "name"
+        {
             let s = node_text(child, src);
             if !s.is_empty() {
                 return Some(s);
+            }
+        }
+        if k == "function_declarator"
+            || k == "pointer_declarator"
+            || k == "reference_declarator"
+            || k == "qualified_identifier"
+            || k == "object_reference"
+        {
+            if let Some(nested) = first_identifier(child, src) {
+                return Some(nested);
             }
         }
     }
@@ -121,9 +142,21 @@ fn first_identifier(node: Node<'_>, src: &[u8]) -> Option<String> {
 
 fn collect_calls_in_subtree(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>) {
     let kind = node.kind();
-    if kind == "call_expression" || kind == "call" {
+    if matches!(
+        kind,
+        "call_expression"
+            | "call"
+            | "method_invocation"
+            | "invocation_expression"
+            | "function_call_expression"
+            | "member_call_expression"
+            | "scoped_call_expression"
+            | "invocation"
+    ) {
         if let Some(fn_node) = node
-            .child_by_field_name("function")
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("method"))
+            .or_else(|| node.child_by_field_name("function"))
             .or_else(|| node.child(0))
         {
             let raw = node_text(fn_node, src);
@@ -153,7 +186,16 @@ fn collect_node(
     symbols: &mut Vec<SymbolEntry>,
 ) {
     let kind = node.kind();
-    if kind.contains("import") || kind == "use_declaration" {
+    if kind.contains("import")
+        || matches!(
+            kind,
+            "use_declaration"
+                | "preproc_include"
+                | "using_directive"
+                | "namespace_use_declaration"
+                | "package_declaration"
+        )
+    {
         let txt = node_text(node, src);
         if !txt.is_empty() {
             imports.push(txt.lines().next().unwrap_or("").to_string());
@@ -175,7 +217,19 @@ fn collect_node(
             | "function_definition"
             | "class_definition"
             | "method_declaration"
+            | "constructor_declaration"
             | "type_declaration"
+            | "struct_specifier"
+            | "class_specifier"
+            | "namespace_definition"
+            | "method"
+            | "singleton_method"
+            | "class"
+            | "module"
+            | "create_table"
+            | "create_view"
+            | "create_function"
+            | "create_procedure"
     );
 
     if is_symbol {
@@ -386,5 +440,38 @@ mod tests {
 
         let prefetch = suggest_prefetch_files(&all, "src/auth.ts", 2);
         assert_eq!(prefetch, vec!["src/handler.ts".to_string()]);
+    }
+
+    #[test]
+    fn extracts_java_cpp_csharp_sql_semantics() {
+        let java = extract_file_semantics(
+            "src/AuthService.java",
+            "import java.util.List;\npublic class AuthService {\n  public boolean verifyUser(String u) {\n    return storeLookup(u);\n  }\n}\n",
+        );
+        assert!(!java.imports.is_empty());
+        assert!(java.symbols.iter().any(|s| s.name == "verifyUser"));
+        assert!(java.symbols.iter().any(|s| s.calls.contains(&"storeLookup".to_string())));
+
+        let cpp = extract_file_semantics(
+            "native/engine.cpp",
+            "#include <string>\nint runKernel(int x) {\n  return helperStep(x);\n}\n",
+        );
+        assert!(!cpp.imports.is_empty());
+        assert!(cpp.symbols.iter().any(|s| s.name == "runKernel"));
+        assert!(cpp.symbols.iter().any(|s| s.calls.contains(&"helperStep".to_string())));
+
+        let cs = extract_file_semantics(
+            "App/TokenGate.cs",
+            "using System;\npublic class TokenGate {\n  public bool Check(string s) {\n    return ValidateCore(s);\n  }\n}\n",
+        );
+        assert!(!cs.imports.is_empty());
+        assert!(cs.symbols.iter().any(|s| s.name == "Check"));
+        assert!(cs.symbols.iter().any(|s| s.calls.contains(&"ValidateCore".to_string())));
+
+        let sql = extract_file_semantics(
+            "db/schema.sql",
+            "CREATE TABLE audit_events (\n  id BIGINT PRIMARY KEY,\n  actor TEXT\n);\n",
+        );
+        assert!(sql.symbols.iter().any(|s| s.name == "audit_events"));
     }
 }
