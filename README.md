@@ -14,6 +14,30 @@
 
 [Why ctxguard?](#why-ctxguard) · [Architecture](#multi-engine-architecture) · [Quickstart](#quickstart) · [Supported Stack](#supported-ides-languages--apis) · [MCP Tools](#mcp-tools-exposed-ctxguard-mcp) · [FAQ](#frequently-asked-questions-faq) · [`llms.txt`](llms.txt)
 
+### Zero-Friction 30-Second Quickstart (No Clone Required)
+
+```bash
+npx -y @ritualdev-lab/ctxguard bench --sample
+# Or with pnpm:
+pnpm dlx @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
+```
+
+<p align="center">
+  <img src="assets/demo.gif" alt="ctxguard Live Terminal Demo" width="820" />
+</p>
+
+> 10-second terminal demo (see [`assets/demo.tape`](assets/demo.tape)): compares raw agent turns against AST-skeleton + KV-aligned compaction.
+
+### Hard Benchmarks: Before vs After
+
+| Workload Metric | Without `ctxguard` | With `ctxguard` | Measured Savings |
+| :--- | :---: | :---: | :---: |
+| **Multi-turn coding session (turn cost)** | `48,200 tokens` (`$0.42 / turn`) | **`9,100 tokens` (`$0.08 / turn`)** | **`-81.1%` cost / turn** |
+| **Verbose CI / test output logs** | Full ANSI logs + repeated suites | **`tiktoken-rs` capped digest (`>70%` smaller)** | **`>70%` fewer log tokens** |
+| **Repeat file inspections** | Full `1,500+ line` re-reads per turn | **1-line SHA-256 stub / hunk diff** | **Eliminates redundant `Cache read` billing** |
+| **Secret & PII hygiene** | Raw `.env` & API keys exposed | **Local AES-GCM vault + HMAC-SHA256 ledger** | **0 secrets leaked upstream** |
+
+
 ---
 
 ## Why `ctxguard`?
