@@ -52,7 +52,7 @@
     "typecheck": "tsc --noEmit -p ./"
   },
   "devDependencies": {
-    "@types/node": "^22.10.2",
+    "@types/node": "^26.6.11",
     "@types/vscode": "^1.90.0",
     "typescript": "^5.7.2"
   }
