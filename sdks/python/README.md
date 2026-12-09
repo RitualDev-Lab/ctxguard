@@ -12,27 +12,19 @@
 
 ## Quick Start
 
+- **Supported Python Versions & Platforms:** Python `>= 3.10` (`py.typed` PEP 561) on Linux, macOS, and Windows.
+- **Install Mode:** Library dependency via `pip install ritualdev-ctxguard` (or `uv add ritualdev-ctxguard`); pair with the CLI proxy via `npx -y @ritualdev-lab/ctxguard proxy` (`uvx`/zero-install Node launcher).
+
 ```bash
 pip install ritualdev-ctxguard
 ```
 
 ```python
-from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets
+from ctxguard import align_prompt_payload, redact_secrets
 
-# Pre-ingestion secret redaction
 report = redact_secrets("GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234")
 print(report.text, report.redactions_count)
-
-# Deterministic KV prompt-cache prefix alignment
-aligned, stats = align_prompt_payload({
-    "system": "System instructions " * 30,
-    "tools": [{"name": "z_tool", "input_schema": {}}, {"name": "a_tool", "input_schema": {}}],
-    "messages": [{"role": "user", "content": "Hello"}],
-})
-
-# Connect to running `ctxguard proxy` HTTP gateway
-client = CtxGuardClient("http://127.0.0.1:4870", user_id="ci-agent")
-print(client.stats())
+# Expected output: GITHUB_TOKEN=[CTXGUARD:GITHUB:1] 1
 ```
 
 ## Features

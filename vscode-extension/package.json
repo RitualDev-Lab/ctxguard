@@ -1,7 +1,7 @@
 {
   "name": "vscode-ctxguard",
   "displayName": "ctxguard Context Telemetry",
-  "description": "Live token savings, USD saved, secret redactions, KV cache hits, and HMAC audit integrity view for ctxguard.",
+  "description": "VS Code sidebar telemetry for ctxguard: token savings, secret redactions & KV cache hits.",
   "version": "0.1.0",
   "publisher": "ritualdev-lab",
   "license": "MIT",
@@ -14,17 +14,12 @@
     "mcp",
     "model-context-protocol",
     "context-optimization",
-    "tokens",
     "token-reduction",
     "prompt-cache",
     "kv-cache",
-    "tree-sitter",
     "secret-redaction",
-    "security",
-    "telemetry",
     "cursor",
-    "claude-code",
-    "ai-agents"
+    "claude-code"
   ],
   "repository": {
     "type": "git",
