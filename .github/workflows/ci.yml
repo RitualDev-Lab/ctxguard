@@ -24,6 +24,9 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Rust Lint (Clippy, warnings as errors)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run Rust Unit Tests
         run: cargo test --workspace --verbose
 
