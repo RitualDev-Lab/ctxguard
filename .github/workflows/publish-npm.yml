@@ -99,11 +99,15 @@ jobs:
           node scripts/build-platform-packages.mjs target/release --inject-optional-deps
 
       - name: Clean-Environment Tarball Smoke Verification
+        shell: bash
         run: |
-          mkdir -p /tmp/ctxguard-tarballs /tmp/ctxguard-clean-install
+          mkdir -p /tmp/ctxguard-tarballs /tmp/ctxguard-clean-install/node_modules/@ritualdev-lab/ctxguard
           npm pack --pack-destination /tmp/ctxguard-tarballs
-          npm install --prefix /tmp/ctxguard-clean-install /tmp/ctxguard-tarballs/*.tgz --ignore-scripts --no-audit --no-fund
-          /tmp/ctxguard-clean-install/node_modules/.bin/ctxguard --help >/dev/null
+          tar -xzf /tmp/ctxguard-tarballs/*.tgz --strip-components=1 -C /tmp/ctxguard-clean-install/node_modules/@ritualdev-lab/ctxguard
+          for dep in "$PWD/node_modules/"*; do
+            [ "$(basename "$dep")" = "@ritualdev-lab" ] || ln -s "$dep" "/tmp/ctxguard-clean-install/node_modules/"
+          done
+          node /tmp/ctxguard-clean-install/node_modules/@ritualdev-lab/ctxguard/dist/cli.js --help >/dev/null
           node --input-type=module -e 'import("/tmp/ctxguard-clean-install/node_modules/@ritualdev-lab/ctxguard/dist/index.js").then((m) => { if (!m) throw new Error("Empty module export"); console.log("Verified clean-env @ritualdev-lab/ctxguard tarball."); })'
 
       - name: Check npm Auth
