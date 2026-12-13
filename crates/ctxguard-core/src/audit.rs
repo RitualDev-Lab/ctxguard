@@ -43,6 +43,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sign_entry(
     secret: &[u8],
     seq: u64,
