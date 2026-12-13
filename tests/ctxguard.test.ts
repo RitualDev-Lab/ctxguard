@@ -1257,6 +1257,15 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.equal(fs.existsSync(".github/workflows/publish-npm.yml"), true);
     assert.equal(fs.existsSync(".github/workflows/publish-pypi.yml"), true);
     assert.equal(fs.existsSync(".github/workflows/publish-registries.yml"), true);
+    assert.equal(fs.existsSync("CONTRIBUTING.md"), true);
+    assert.equal(fs.existsSync("CODEOWNERS"), true);
+
+    const { verifyVersionSync } = await import("../scripts/verify-version-sync.mjs");
+    const synced = verifyVersionSync(process.cwd());
+    assert.equal(synced.version, pkg.version);
+
+    const { CTXGUARD_VERSION } = await import("../src/version.js");
+    assert.equal(CTXGUARD_VERSION, pkg.version);
   });
 
   it("predicts speculative pre-fetch candidates, error-trace culprits, and shortest dependency paths", async () => {

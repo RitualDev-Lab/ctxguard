@@ -2,6 +2,11 @@
 
 All notable changes to `@ritualdev-lab/ctxguard` and `ritualdev-ctxguard` are documented here.
 
+## [0.1.4] - 2026-12-14
+- Synchronized package, Rust workspace, Python SDK, MCP `server.json`, CLI `--version`, and documentation metadata to `0.1.4`, backed by `scripts/verify-version-sync.mjs`.
+- Fixed Rust `1.100.0` `clippy -D warnings` lints (`audit.rs`, `diagnostics.rs`, `lib.rs`) and Cargo `homepage` warning.
+- Eliminated OpenSSF Scorecard `Pinned-Dependencies` alerts (`#34`, `#35`) in release workflows and added `CONTRIBUTING.md` and `CODEOWNERS`.
+
 ## [0.1.3] - 2026-12-08
 - Fixed CodeQL and OpenSSF Scorecard security findings (`ctxguard#23`).
 - Hardened release CI workflows with least-privilege permissions, clean-environment npm tarball / Python venv verification, and sanitized `welcome-contributor.yml`.

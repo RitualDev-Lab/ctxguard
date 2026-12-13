@@ -9,6 +9,7 @@ import { CtxGuardEngine } from "../core/engine.js";
 import { createHandoffCapsule, formatHandoffMarkdown } from "../handoff/capsule.js";
 import { PersistentSemanticIndex, type PrefetchCandidate } from "../index/semantic-index.js";
 import { resolveContainedRealPath } from "../security/policy.js";
+import { CTXGUARD_VERSION } from "../version.js";
 import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "./refactor.js";
 import { McpMetaRouter } from "./router.js";
 
@@ -36,7 +37,7 @@ export function createCtxGuardMcpServer(
   }
   const server = new McpServer({
     name: "ctxguard-mcp",
-    version: "0.1.0",
+    version: CTXGUARD_VERSION,
   });
 
   async function buildSpeculativePrefetchSection(

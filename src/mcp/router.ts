@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { estimateTokens } from "../core/ts-fallback.js";
 import { redactSecrets } from "../security/redact.js";
+import { CTXGUARD_VERSION } from "../version.js";
 
 export interface DownstreamServerConfig {
   name: string;
@@ -151,7 +152,7 @@ class PooledStdioSession {
       this.initPromise = this.sendRpc("initialize", {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "ctxguard-router", version: "0.1.0" },
+        clientInfo: { name: "ctxguard-router", version: CTXGUARD_VERSION },
       }).then(() => {
         try {
           if (!this.closed) {
