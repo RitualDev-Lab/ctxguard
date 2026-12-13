@@ -1,7 +1,7 @@
 # ctxguard ⚡
 
 > **Open-source LLM Context Optimization, Security & Prompt-Cache Gateway (`v0.1.2`)**  
-> **TL;DR:** `ctxguard` sits between AI coding agents (Claude Code, Cursor, Windsurf, Cline, Copilot, Codex CLI, Antigravity) and your codebase or LLM APIs to **cut `Cache read` token bloat by 70%+**, preserve deterministic **KV prompt-cache hits**, redact **`.env` secrets and API keys** before prompt ingestion, and log every action in an immutable **HMAC-SHA256 audit chain**.
+> **TL;DR:** `ctxguard` sits between AI coding agents (Claude Code, Cursor, Windsurf, Cline, Copilot, Codex CLI, Antigravity) and your codebase or LLM APIs to **compact verbose logs and file reads (`>70%` in sample benchmarks)**, preserve deterministic **KV prompt-cache hits**, redact recognized **`.env` secrets and API keys** pre-ingestion, and record actions in an append-only **HMAC-SHA256 audit chain**.
 
 [![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/GitHub_Marketplace-ctxguard-2563eb?style=flat-square&logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)
@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![GitHub Sponsors](https://img.shields.io/badge/GitHub_Sponsors-RitualDev--Lab-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/RitualDev-Lab)
 
-[Why ctxguard?](#why-ctxguard) · [Architecture](#multi-engine-architecture) · [Quickstart](#quickstart) · [Supported Stack](#supported-ides-languages--apis) · [MCP Tools](#mcp-tools-exposed-ctxguard-mcp) · [FAQ](#frequently-asked-questions-faq) · [`llms.txt`](llms.txt)
+[Why ctxguard?](#why-ctxguard) · [Architecture](#multi-engine-architecture) · [Quickstart](#quickstart) · [Supported Stack](#supported-ides-languages--apis) · [Threat Boundaries & Parity](#threat-boundaries-platform-scope--registry-parity) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [`llms.txt`](llms.txt)
 
 ### Zero-Friction 30-Second Quickstart (No Clone Required)
 
@@ -28,14 +28,16 @@ pnpm dlx @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
 
 > 10-second terminal demo (see [`assets/demo.tape`](assets/demo.tape)): compares raw agent turns against AST-skeleton + KV-aligned compaction.
 
-### Hard Benchmarks: Before vs After
+### Sample Benchmarks: Before vs After
 
-| Workload Metric | Without `ctxguard` | With `ctxguard` | Measured Savings |
+Measured using the built-in sample harness (`npx -y @ritualdev-lab/ctxguard bench --sample`; actual savings vary by file structure, log noise, and agent prompt length):
+
+| Sample Workload Metric | Without `ctxguard` | With `ctxguard` | Sample Benchmark Outcome |
 | :--- | :---: | :---: | :---: |
-| **Multi-turn coding session (turn cost)** | `48,200 tokens` (`$0.42 / turn`) | **`9,100 tokens` (`$0.08 / turn`)** | **`-81.1%` cost / turn** |
-| **Verbose CI / test output logs** | Full ANSI logs + repeated suites | **`tiktoken-rs` capped digest (`>70%` smaller)** | **`>70%` fewer log tokens** |
-| **Repeat file inspections** | Full `1,500+ line` re-reads per turn | **1-line SHA-256 stub / hunk diff** | **Eliminates redundant `Cache read` billing** |
-| **Secret & PII hygiene** | Raw `.env` & API keys exposed | **Local AES-GCM vault + HMAC-SHA256 ledger** | **0 secrets leaked upstream** |
+| **Multi-turn session fixture (estimated turn cost)** | `48,200 tokens` (`$0.42 / turn` est.) | **`9,100 tokens` (`$0.08 / turn` est.)** | **`-81.1%` in sample fixture** |
+| **Verbose CI / test output logs** | Full ANSI logs + repeated suites | **`tiktoken-rs` capped digest** | **`>70%` token reduction on sample logs** |
+| **Repeat file inspections** | Full `1,500+ line` re-reads per turn | **1-line SHA-256 stub / hunk diff** | **Avoids redundant unchanged file re-reads** |
+| **Secret & PII hygiene** | Raw `.env` & API keys exposed | **Local AES-GCM vault + HMAC-SHA256 ledger** | **Recognized secrets pseudonymized pre-egress** |
 
 
 ---
@@ -230,14 +232,14 @@ Native Rust Tree-sitter AST skeletoning and semantic indexing support 13 languag
 ### How does `ctxguard` prevent leaking `.env` secrets or API keys?
 Every file read, log compaction, and JSON fold passes through TOML sandbox policy enforcement and pre-ingestion secret redaction before touching an LLM prompt. Sensitive tokens are replaced with reversible session surrogates in a local AES-GCM/scrypt-backed vault, and every access decision is recorded in a tamper-evident **HMAC-SHA256** audit chain.
 
-### Can `ctxguard` run 100% locally without external cloud calls?
+### Can `ctxguard` run locally without external cloud calls?
 Yes. The Rust native engine, TypeScript CLI/MCP server, Go reverse proxy, and Python SDK operate entirely locally with zero mandatory cloud telemetry, and support routing directly to local OpenAI-compatible or Ollama endpoints.
 
 ---
 
 ## 💖 Sponsor & Support Open-Source Development
 
-`ctxguard` is 100% open-source and MIT licensed. Your sponsorship directly funds cross-platform Rust/Go/TypeScript CI runners, benchmark infrastructure, and local-first AI security tooling.
+`ctxguard` is open-source under the MIT License. Your sponsorship directly funds cross-platform Rust/Go/TypeScript CI runners, benchmark infrastructure, and local-first AI security tooling.
 
 <div align="center">
 
@@ -255,9 +257,22 @@ Yes. The Rust native engine, TypeScript CLI/MCP server, Go reverse proxy, and Py
 
 ---
 
+## Threat Boundaries, Platform Scope & Registry Parity
+
+- **What Is Inspected, Retained & Forwarded**: `ctxguard` inspects file reads, terminal/CI logs, and proxy payloads locally using Rust Tree-sitter/redaction engines, retaining AES-GCM surrogate mappings, SHA-256 diff hashes, and HMAC audit entries on host storage. **Outbound traffic** goes only to the upstream LLM/Ollama API configured in `ctxguard proxy` (or opt-in OTLP metrics), never to RitualDev servers. See [SECURITY.md](SECURITY.md) for out-of-scope threats (bypassed calls, host compromise, upstream provider retention).
+- **Install Modes & Supported Versions**:
+  - One-shot CLI / MCP (`Node.js >= 20.0.0`, MIT): `npx @ritualdev-lab/ctxguard mcp`
+  - Global CLI (`ctxguard`): `npm install -g @ritualdev-lab/ctxguard`
+  - Node.js / TS Library (`MIT`): `npm install @ritualdev-lab/ctxguard`
+  - Python SDK (`MIT`, Python `>= 3.10`, `sdks/python/`): `pip install ritualdev-ctxguard`
+- **Platform Prebuilt Native Packages**: Prebuilt `ctxguard-core` / `ctxguard-proxy` binaries target `linux-x64`, `win32-x64`, and `darwin-arm64`; other targets require building Rust/Go from source (`cargo build --release` + `go build`).
+
+---
+
 ## Security, AI Specs & License
 
-- **Security Policy**: [SECURITY.md](SECURITY.md) — Report vulnerabilities via [GitHub Private Security Advisories](https://github.com/RitualDev-Lab/ctxguard/security/advisories/new)
+- **Security Policy & Threat Boundaries**: [SECURITY.md](SECURITY.md) — Report vulnerabilities via [GitHub Private Security Advisories](https://github.com/RitualDev-Lab/ctxguard/security/advisories/new)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - **AI / LLM Machine Specification**: [`llms.txt`](llms.txt) · [`SKILL.md`](SKILL.md)
 - **Issue & PR Templates**: [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE) · [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md)
 - **License**: [MIT](LICENSE) © [RitualDev Lab](https://ritualdev.in)
