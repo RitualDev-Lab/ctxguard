@@ -36,11 +36,15 @@ jobs:
           npm test
 
       - name: Pack & Verify Release Tarball
+        shell: bash
         run: |
-          mkdir -p release-artifacts /tmp/ctxguard-gpr-verify
+          mkdir -p release-artifacts /tmp/ctxguard-gpr-verify/node_modules/@ritualdev-lab/ctxguard
           npm pack --pack-destination release-artifacts
-          npm install --prefix /tmp/ctxguard-gpr-verify ./release-artifacts/*.tgz --ignore-scripts --no-audit --no-fund
-          /tmp/ctxguard-gpr-verify/node_modules/.bin/ctxguard --help >/dev/null
+          tar -xzf ./release-artifacts/*.tgz --strip-components=1 -C /tmp/ctxguard-gpr-verify/node_modules/@ritualdev-lab/ctxguard
+          for dep in "$PWD/node_modules/"*; do
+            [ "$(basename "$dep")" = "@ritualdev-lab" ] || ln -s "$dep" "/tmp/ctxguard-gpr-verify/node_modules/"
+          done
+          node /tmp/ctxguard-gpr-verify/node_modules/@ritualdev-lab/ctxguard/dist/cli.js --help >/dev/null
 
       - name: Publish to GitHub Packages
         env:

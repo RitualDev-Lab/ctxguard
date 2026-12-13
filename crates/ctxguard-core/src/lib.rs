@@ -141,6 +141,7 @@ impl ContextEngine {
         (Some(cap), Some(current_turn))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn optimize_file_read(
         &self,
         session_id: &str,
