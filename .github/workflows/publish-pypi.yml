@@ -5,13 +5,14 @@ on:
     types: [published]
   workflow_dispatch:
 
-permissions:
-  contents: read
-  id-token: write
+permissions: read-all
 
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -25,6 +26,9 @@ jobs:
           python -B -m unittest discover -s tests -v
           python -m pip install --require-hashes -r requirements-build.txt
           python -m build
+          python -m venv /tmp/ctxguard-verify-venv
+          /tmp/ctxguard-verify-venv/bin/pip install --no-deps dist/*.whl
+          /tmp/ctxguard-verify-venv/bin/python -c "import ctxguard; print('Verified clean-venv ctxguard:', getattr(ctxguard, '__version__', 'ok'))"
 
       - name: Check PyPI Auth Mode
         id: check
