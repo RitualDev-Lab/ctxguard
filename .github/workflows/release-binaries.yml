@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build binaries for (defaults to v0.1.0)"
+        description: "Release tag to build binaries for (defaults to v0.1.4)"
         required: false
-        default: "v0.1.0"
+        default: "v0.1.4"
 
 permissions: read-all
 
@@ -27,6 +27,12 @@ jobs:
             target: linux-x86_64
             goos: linux
             goarch: amd64
+            ext: ""
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            goos: linux
+            goarch: arm64
             ext: ""
             archive: tar.gz
           - os: windows-latest
@@ -86,10 +92,28 @@ jobs:
         run: |
           node scripts/build-platform-packages.mjs target/release
 
+      - name: Extract Release Notes from CHANGELOG.md
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.argv[1];
+            const log = fs.readFileSync("CHANGELOG.md", "utf-8");
+            const esc = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const m = log.match(new RegExp("## \\[" + esc + "\\][^\\n]*\\n([\\s\\S]*?)(?=\\n## \\[|$)"));
+            const body = m ? m[1].trim() : `Release v${ver}`;
+            fs.writeFileSync("release-dist/RELEASE_NOTES.md", body + "\n", "utf-8");
+          ' "$TAG_VER"
+
       - name: Attach Assets to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          body_path: release-dist/RELEASE_NOTES.md
           files: |
-            release-dist/*
+            release-dist/*.tar.gz
+            release-dist/*.zip
+            release-dist/*.sha256
           generate_release_notes: true

@@ -71,41 +71,68 @@ In multi-turn AI coding sessions (Claude Code, Cursor, Windsurf, Cline, Codex CL
 
 ## Supported IDEs, Languages & APIs
 
-- **AI Coding Clients (`ctxguard init --policy`)**: Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, and Antigravity.
+- **8 Supported AI Coding Clients (`npx @ritualdev-lab/ctxguard init --policy`)** verified against [`src/integrations/fleet.ts`](src/integrations/fleet.ts):
+
+| Client (`--clients`) | Tool | Config File Wired |
+| :--- | :--- | :--- |
+| `claude-code` | Claude Code | `.claude/settings.json` + `.mcp.json` |
+| `cursor` | Cursor | `.cursor/mcp.json` |
+| `windsurf` | Windsurf | `.windsurf/mcp_config.json` / `~/.codeium/windsurf/mcp_config.json` |
+| `cline-roo` | Cline / Roo Code | `.roo/mcp.json` / VS Code Cline `cline_mcp_settings.json` |
+| `opencode` | OpenCode | `opencode.json` / `~/.config/opencode/opencode.json` |
+| `copilot` | GitHub Copilot (VS Code MCP) | `.vscode/mcp.json` |
+| `codex` | Codex CLI | `.codex/config.toml` / `~/.codex/config.toml` |
+| `antigravity` | Antigravity | `~/.gemini/antigravity/mcp_config.json` |
+
 - **Native Rust Tree-sitter AST & Semantic Indexing**: TypeScript (`.ts`), TSX (`.tsx`), JavaScript (`.js`/`.jsx`), Python (`.py`), Rust (`.rs`), Go (`.go`), Java (`.java`), C (`.c`/`.h`), C++ (`.cpp`/`.cc`/`.cxx`/`.hpp`), C# (`.cs`), SQL (`.sql`), Ruby (`.rb`), and PHP (`.php`).
 - **LLM API & Gateway Compatibility**: Anthropic `/v1/messages` (streaming SSE + `cache_read` attribution), OpenAI `/v1/chat/completions` (HTTP 429 failover), and local Ollama endpoints.
 
 ---
 
-## Quickstart
+## Quickstart: Core 4-Command Workflow (Day 1)
 
-### 1. Wrap Noisy Commands
 ```bash
-npx @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
+# 1. See measured token & USD savings in 10 seconds
+npx -y @ritualdev-lab/ctxguard bench --sample
+
+# 2. Preview and wire your AI coding clients + starter ctxguard.toml policy
+npx -y @ritualdev-lab/ctxguard init --dry-run
+npx -y @ritualdev-lab/ctxguard init --policy
+
+# 3. Wrap noisy test/build runners with ANSI stripping, dedup & hard token caps
+npx -y @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test
+
+# 4. Run ctxguard as your stdio MCP Context Proxy server
+npx -y @ritualdev-lab/ctxguard mcp
 ```
 
-### 2. Read AST Code Skeletons & Targeted Spans
+### Real-Repo Before/After Benchmark Recipe (Jest / Vitest / Pytest)
+
+Measure actual reduction on your own codebase before committing to config changes:
+
 ```bash
-# Initial read returns signatures, types, imports & line spans (with secrets redacted)
-npx @ritualdev-lab/ctxguard read src/server.ts
+# JavaScript / TypeScript (Vitest / Jest)
+npx vitest run > raw.log 2>&1
+wc -c raw.log
+npx -y @ritualdev-lab/ctxguard wrap --max-tokens 2000 --stats -- npx vitest run
 
-# Re-reading an untouched file returns a 1-line SHA-256 stub; edits return compact hunks
-npx @ritualdev-lab/ctxguard read src/server.ts
+# Python (Pytest)
+pytest -vv > raw-py.log 2>&1
+npx -y @ritualdev-lab/ctxguard compact --max-tokens 1500 < raw-py.log | wc -c
 
-# Fetch a specific implementation span
-npx @ritualdev-lab/ctxguard read src/server.ts --start 42 --end 95
+# Or replay a recorded Claude Code / MCP session log (.jsonl):
+npx -y @ritualdev-lab/ctxguard bench ./session.jsonl
 ```
 
-### 3. Start the HTTP LLM Reverse Proxy & Live Dashboard
-```bash
-# TypeScript proxy + live web UI at http://127.0.0.1:4870/dashboard
-npx @ritualdev-lab/ctxguard proxy --port 4870 --upstream https://api.anthropic.com
+### Multi-Registry Installation & Distribution
+- **npm**: `npx @ritualdev-lab/ctxguard` (prebuilt native packages for `@ritualdev-lab/ctxguard-{linux-x64,linux-arm64,win32-x64,darwin-arm64}`, with zero-dependency `ts-fallback` anywhere Node 20+ runs)
+- **PyPI**: `pip install ritualdev-ctxguard` (`from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets`)
+- **Container / GitHub Packages**: `docker pull ghcr.io/ritualdev-lab/ctxguard:latest`
+- **Homebrew**: `brew install ritualdev-lab/tap/ctxguard`
+- **VS Code Marketplace / Open VSX**: `vscode-ctxguard`
+- **Official MCP Registry**: `io.github.RitualDev-Lab/ctxguard` ([server.json](server.json))
 
-# High-throughput Go proxy with sticky session affinity + background fast tiering
-cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstreams https://api.anthropic.com --fast-upstream http://127.0.0.1:11434
-```
-
-### 4. Production Team Sidecar & GitHub Marketplace Action
+### Production Team Sidecar & GitHub Marketplace Action
 ```bash
 # Team Go proxy + shared Semantic Index + Prometheus + pre-configured Grafana ROI dashboards
 cd deploy && docker compose up -d
@@ -125,58 +152,40 @@ Use **[`RitualDev-Lab/ctxguard@v0.1.4`](https://github.com/marketplace/actions/c
     max-blob-kb: "512"
 ```
 
-### 5. Zero-Config Multi-IDE Fleet Onboarding (`ctxguard init`)
+<details>
+<summary><strong>Daily Utilities &amp; Enterprise Commands (read, proxy, semantic index, CoW sandbox, audit)</strong></summary>
+
 ```bash
-# Auto-discovers, wires, and verifies installed AI coding clients in one pass:
-# Claude Code, Cursor, Windsurf, Cline / Roo Code, OpenCode, GitHub Copilot, Codex CLI, Antigravity
-npx @ritualdev-lab/ctxguard init --policy
+# AST skeleton reads & SHA-256 unchanged stubs / hunks
+npx @ritualdev-lab/ctxguard read src/server.ts
+npx @ritualdev-lab/ctxguard read src/server.ts --start 42 --end 95
 
-# Wire all 8 clients regardless of prior config detection, or preview first with --dry-run
-npx @ritualdev-lab/ctxguard init --all --dry-run
+# TypeScript or Go SSE Reverse Proxy + /dashboard + /metrics
+npx @ritualdev-lab/ctxguard proxy --port 4870 --upstream https://api.anthropic.com
+cd go-proxy && go run ./cmd/ctxguard-proxy --listen :4871 --upstreams https://api.anthropic.com --fast-upstream http://127.0.0.1:11434
 
-# Verify cryptographic HMAC-SHA256 audit chain + tune policy rules
-npx @ritualdev-lab/ctxguard audit verify
-npx @ritualdev-lab/ctxguard policy optimize
-```
-
-### 6. Multi-Registry Installation & Distribution
-- **npm**: `npx @ritualdev-lab/ctxguard` (plus native platform packages `@ritualdev-lab/ctxguard-{linux-x64,win32-x64,darwin-arm64}`)
-- **PyPI**: `pip install ritualdev-ctxguard` (`from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets`)
-- **Container / GitHub Packages**: `docker pull ghcr.io/ritualdev-lab/ctxguard:latest`
-- **Homebrew**: `brew install ritualdev-lab/tap/ctxguard`
-- **VS Code Marketplace / Open VSX**: `vscode-ctxguard`
-- **Official MCP Registry**: `io.github.RitualDev-Lab/ctxguard` ([server.json](server.json))
-
-### 7. Benchmark Savings, Check Health & Inspect Live Telemetry
-```bash
-# Replay a recorded .jsonl session (or --sample) to prove cache-read & USD savings
-npx @ritualdev-lab/ctxguard bench --sample
-
-# Diagnose native Rust/Go binaries, hooks, policy & HMAC audit chain
+# Engine diagnostics (rust vs ts-fallback), telemetry & Context Debt
 npx @ritualdev-lab/ctxguard doctor
-
-# View cumulative savings, upstream provider cache_read ratio & USD saved
 npx @ritualdev-lab/ctxguard stats
+npx @ritualdev-lab/ctxguard debt
 
-# Build/query commit-keyed Semantic Repo Index, trace call paths & manage checkpoints
+# Semantic Repo Index, AST-scoped refactor & Plan-and-Verify checkpoints
 npx @ritualdev-lab/ctxguard index
 npx @ritualdev-lab/ctxguard symbol verifyToken --impact
 npx @ritualdev-lab/ctxguard path handleLogin querySession
 npx @ritualdev-lab/ctxguard refactor rename oldFn newFn --dry-run
 npx @ritualdev-lab/ctxguard checkpoint create --label pre-edit
 
-# Run risky commands inside an isolated CoW overlay & inspect unified security fabric
+# CoW sandbox, SQL/TOML policy checks, HMAC audit chain & signed benchmark proof
 npx @ritualdev-lab/ctxguard sandbox -- npm test
 npx @ritualdev-lab/ctxguard policy check "DROP TABLE users" --type sql
+npx @ritualdev-lab/ctxguard audit verify
 npx @ritualdev-lab/ctxguard fabric status
-
-# Inspect Context Debt hotspots, share signed savings badges & sync Cloud Control Plane
-npx @ritualdev-lab/ctxguard debt
 npx @ritualdev-lab/ctxguard bench --share
 npx @ritualdev-lab/ctxguard bench --distill --write
-npx @ritualdev-lab/ctxguard login --org ritualdev-lab --url https://cloud.ctxguard.io
-npx @ritualdev-lab/ctxguard handoff --goal "Fix failing auth tests"
 ```
+
+</details>
 
 ---
 

@@ -255,9 +255,10 @@ export async function dispatchCliCommand(
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(formatBenchmarkReport(report));
-        console.log(
-          `\nSaved $${report.estimated_usd_saved.toFixed(4)} — ⭐ Star us at https://github.com/RitualDev-Lab/ctxguard`,
-        );
+        const nextStep = targetArg
+          ? `Next: run 'npx -y @ritualdev-lab/ctxguard bench ${targetArg} --distill --write' for a SKILL.md playbook, or 'npx -y @ritualdev-lab/ctxguard init --dry-run' to preview IDE wiring.`
+          : "Next: run 'npx -y @ritualdev-lab/ctxguard init --dry-run' to preview IDE wiring, or 'npx -y @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test' on your repo.";
+        console.log(`\nSaved $${report.estimated_usd_saved.toFixed(4)} — ${nextStep}`);
       }
       return {};
     }

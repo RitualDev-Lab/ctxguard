@@ -47,6 +47,7 @@ export function platformPackageName(
   const key = `${platform}-${arch}`;
   if (key === "win32-x64") return "@ritualdev-lab/ctxguard-win32-x64";
   if (key === "linux-x64") return "@ritualdev-lab/ctxguard-linux-x64";
+  if (key === "linux-arm64") return "@ritualdev-lab/ctxguard-linux-arm64";
   if (key === "darwin-arm64") return "@ritualdev-lab/ctxguard-darwin-arm64";
   if (key === "darwin-x64") return "@ritualdev-lab/ctxguard-darwin-x64";
   return null;
