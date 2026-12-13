@@ -1,4 +1,6 @@
-export const VERSION = "0.1.0";
+import { CTXGUARD_VERSION } from "../version.js";
+
+export const VERSION = CTXGUARD_VERSION;
 
 export const HELP_TEXT = `
 ⚡ ctxguard — Enterprise Context Optimization & Prompt-Cache Gateway

@@ -1,4 +1,5 @@
 import type { StatsSummary } from "../types.js";
+import { CTXGUARD_VERSION } from "../version.js";
 
 /**
  * Format multi-user OpenTelemetry savings metrics into Prometheus / OpenMetrics exposition text.
@@ -52,12 +53,12 @@ export function buildOtlpMetricsPayload(summary: StatsSummary): Record<string, u
         resource: {
           attributes: [
             { key: "service.name", value: { stringValue: "ctxguard-gateway" } },
-            { key: "service.version", value: { stringValue: "0.1.0" } },
+            { key: "service.version", value: { stringValue: CTXGUARD_VERSION } },
           ],
         },
         scopeMetrics: [
           {
-            scope: { name: "ctxguard.telemetry", version: "0.1.0" },
+            scope: { name: "ctxguard.telemetry", version: CTXGUARD_VERSION },
             metrics: [
               {
                 name: "ctxguard.tokens.saved",

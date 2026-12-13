@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { resolveInstallSecret, timingSafeEqualHex } from "../security/secret.js";
+import { CTXGUARD_VERSION } from "../version.js";
 import type { BenchmarkReport } from "./runner.js";
 
 export interface SignedBenchmarkCard {
@@ -49,7 +50,7 @@ export function createSignedBenchmarkCard(
     version: 1,
     issued_at: new Date().toISOString(),
     repo_label: sanitizeRepoLabel(options.repoLabel),
-    ctxguard_version: options.ctxguardVersion ?? "0.1.0",
+    ctxguard_version: options.ctxguardVersion ?? CTXGUARD_VERSION,
     session_turns: report.session_turns,
     raw_context_tokens: report.raw_context_tokens,
     kept_context_tokens: report.kept_context_tokens,

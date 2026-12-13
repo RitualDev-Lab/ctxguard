@@ -73,7 +73,7 @@ client = CtxGuardClient("http://127.0.0.1:4870", user_id="ci-agent")
 
 ## GitHub Actions CI Log Compactor
 ```yaml
-- uses: RitualDev-Lab/ctxguard@v0.1.2
+- uses: RitualDev-Lab/ctxguard@v0.1.4
   if: always()
   with:
     log-path: "test-output.log"
