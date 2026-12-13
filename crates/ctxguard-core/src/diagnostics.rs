@@ -35,11 +35,9 @@ pub fn slice_semantic_git_diff(raw: &str) -> String {
     let mut current: Vec<&str> = Vec::new();
 
     for line in raw.lines() {
-        if line.starts_with("diff --git ") {
-            if !current.is_empty() {
-                blocks.push(current);
-                current = Vec::new();
-            }
+        if line.starts_with("diff --git ") && !current.is_empty() {
+            blocks.push(current);
+            current = Vec::new();
         }
         current.push(line);
     }
@@ -187,7 +185,7 @@ pub fn group_compiler_diagnostics(raw: &str) -> String {
     }
 
     let mut sorted: Vec<Group> = groups.into_values().collect();
-    sorted.sort_by(|a, b| b.count.cmp(&a.count));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.count));
 
     let mut out = vec![format!(
         "[ctxguard diagnostics: grouped {total} errors into {} root-cause clusters]",

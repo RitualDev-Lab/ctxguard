@@ -12,27 +12,19 @@
 
 ## Quick Start
 
+- **Supported Python Versions & Platforms:** Python `>= 3.10` (`py.typed` PEP 561) on Linux, macOS, and Windows.
+- **Install Mode:** Library dependency via `pip install ritualdev-ctxguard` (or `uv add ritualdev-ctxguard`); pair with the CLI proxy via `npx -y @ritualdev-lab/ctxguard proxy` (`uvx`/zero-install Node launcher).
+
 ```bash
 pip install ritualdev-ctxguard
 ```
 
 ```python
-from ctxguard import CtxGuardClient, align_prompt_payload, redact_secrets
+from ctxguard import align_prompt_payload, redact_secrets
 
-# Pre-ingestion secret redaction
 report = redact_secrets("GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234")
 print(report.text, report.redactions_count)
-
-# Deterministic KV prompt-cache prefix alignment
-aligned, stats = align_prompt_payload({
-    "system": "System instructions " * 30,
-    "tools": [{"name": "z_tool", "input_schema": {}}, {"name": "a_tool", "input_schema": {}}],
-    "messages": [{"role": "user", "content": "Hello"}],
-})
-
-# Connect to running `ctxguard proxy` HTTP gateway
-client = CtxGuardClient("http://127.0.0.1:4870", user_id="ci-agent")
-print(client.stats())
+# Expected output: GITHUB_TOKEN=[CTXGUARD:GITHUB:1] 1
 ```
 
 ## Features
@@ -50,10 +42,19 @@ Start the local proxy gateway via `npx -y @ritualdev-lab/ctxguard proxy` (`http:
 | Capability | `ritualdev-ctxguard` | Raw LLM SDK Calls | Manual String Truncation |
 | :--- | :---: | :---: | :---: |
 | **Deterministic KV prefix sorting** | ✅ Built-in | ❌ Cache-busting order | ❌ None |
-| **AST skeleton + log deduplication** | ✅ 70%+ savings | ❌ Full payload billed | ⚠️ Breaks syntax |
-| **Pre-ingestion secret redaction** | ✅ Built-in | ❌ Raw `.env` risk | ❌ None |
+| **AST skeleton + log deduplication** | ✅ Sample-verified (`ctxguard bench --sample`) | ❌ Full payload billed | ⚠️ Breaks syntax |
+| **Pre-ingestion secret redaction** | ✅ Built-in pattern masking | ❌ Raw `.env` risk | ❌ None |
+
+## Supported Environments & Threat Boundaries
+
+- **Supported Python Versions**: Python `>= 3.10` (`py.typed` PEP 561), standard library in-process helpers across Linux, macOS, and Windows; gateway features connect to a running `ctxguard proxy` instance.
+- **Local vs. Egress**: `redact_secrets()` and `align_prompt_payload()` run strictly in-process with zero telemetry; `CtxGuardClient` sends HTTP requests only to `CTXGUARD_PROXY_URL` (`http://127.0.0.1:4870` by default).
+- **Out of Scope**: Prompts sent outside SDK/proxy wrappers, compromised hosts, and upstream LLM provider retention policies.
 
 ## Links
 
 - **GitHub Repository:** [https://github.com/RitualDev-Lab/ctxguard](https://github.com/RitualDev-Lab/ctxguard)
+- **Security Policy & Threat Boundaries:** [SECURITY.md](https://github.com/RitualDev-Lab/ctxguard/blob/main/SECURITY.md)
+- **Changelog:** [CHANGELOG.md](https://github.com/RitualDev-Lab/ctxguard/blob/main/CHANGELOG.md)
+- **License:** [MIT](https://github.com/RitualDev-Lab/ctxguard/blob/main/LICENSE)
 - **Issues:** [https://github.com/RitualDev-Lab/ctxguard/issues](https://github.com/RitualDev-Lab/ctxguard/issues)

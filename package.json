@@ -9,7 +9,7 @@
   "bin": {
     "ctxguard": "dist/cli.js"
   },
-  "files": ["dist", "README.md", "LICENSE", "SKILL.md"],
+  "files": ["dist", "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "SKILL.md"],
   "publishConfig": {
     "access": "public"
   },
@@ -33,15 +33,10 @@
     "llm-proxy",
     "token-reduction",
     "tree-sitter",
-    "tiktoken",
     "claude-code",
     "cursor",
-    "windsurf",
-    "codex",
-    "ai-agents",
     "secret-redaction",
-    "ci-log-compactor",
-    "semantic-index"
+    "ci-log-compactor"
   ],
   "author": "RitualDev Lab <developer@ritualdev.in>",
   "license": "MIT",
