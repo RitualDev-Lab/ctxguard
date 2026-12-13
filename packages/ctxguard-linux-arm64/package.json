@@ -1,0 +1,16 @@
+{
+  "name": "@ritualdev-lab/ctxguard-linux-arm64",
+  "version": "0.1.4",
+  "description": "Prebuilt Linux ARM64 native binaries (ctxguard-core & ctxguard-proxy) for @ritualdev-lab/ctxguard",
+  "os": ["linux"],
+  "cpu": ["arm64"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RitualDev-Lab/ctxguard.git"
+  },
+  "files": ["bin"],
+  "publishConfig": {
+    "access": "public"
+  }
+}

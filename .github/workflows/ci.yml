@@ -85,8 +85,10 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Check Formatting & Lint
-        run: npm run lint
+      - name: Check Formatting, Lint & Version Sync
+        run: |
+          npm run verify:versions
+          npm run lint
 
       - name: Build TypeScript
         run: npm run build

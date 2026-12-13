@@ -9,21 +9,27 @@ Version: ${VERSION}
 USAGE:
   ctxguard <command> [options]
 
-COMMANDS:
-  wrap [opts] -- <cmd...>   Run a shell command with noise stripping, dedup, token cap (or --cow sandbox)
-  sandbox [opts] -- <cmd>   Run risky command inside isolated CoW overlay before mutating workspace
+CORE COMMANDS (Start here):
+  init [opts]               Auto-discover, wire & verify all 8 AI coding clients + policy
+  wrap [opts] -- <cmd...>   Run a shell command with noise stripping, dedup & token cap
+  mcp                       Start stdio MCP Context Proxy server (ctx_read_file, ctx_exec, ...)
+  bench [file.jsonl]        Replay sample or recorded session logs to measure token/USD savings
+
+DAILY UTILITIES:
   read <file> [opts]        Output AST skeleton, targeted line span, or SHA-256 session diff
   compact [opts]            Read stdin and emit noise-stripped, deduplicated, budgeted output
-  mcp                       Start stdio MCP Context Proxy server (ctx_read_file, ctx_exec, ...)
   proxy [opts]              Start zero-buffering SSE LLM Reverse Proxy + /dashboard + /metrics
   dashboard [opts]          Start standalone live web telemetry dashboard (/dashboard)
-  bench [file.jsonl]        Replay session logs with vs. without ctxguard and prove USD/cache savings
-  doctor [opts]             Diagnose Rust/Go native binaries, hooks, policy, audit & proxy health
+  doctor [opts]             Check active engine (rust vs ts-fallback), hooks, policy & audit health
+  stats                     Show cumulative token savings, USD saved & cache-hit analytics
   gate [opts]               Run CI log compactor + blob & ctxguard.toml policy gate
-  index [opts]              Build/refresh commit-keyed Semantic Repo Index (or --export/--import bundle)
+
+ADVANCED & ENTERPRISE:
+  index [opts]              Build/refresh commit-keyed Semantic Repo Index (--export / --import)
   symbol <name> [opts]      Query symbol definitions, callers (--callers), or impact (--impact)
   path <from> <to>          Trace shortest call/import chain between two symbols or files
-  refactor <op> [opts]      Run deterministic AST-scoped 'rename <old> <new>' or 'regex <pat> <rep>'
+  refactor <op> [opts]      Run AST-scoped 'rename <old> <new>' or 'regex <pat> <rep>'
+  sandbox [opts] -- <cmd>   Run risky command inside isolated CoW overlay before mutating workspace
   checkpoint <action>       Manage Plan-and-Verify snapshots (create | diff | rollback | list)
   handoff [opts]            Emit or --verify HMAC-signed Sub-Agent Context Handoff Capsule
   hook                      Process Claude Code PreToolUse/PostToolUse hook JSON from stdin
@@ -37,10 +43,8 @@ COMMANDS:
   fabric status [--json]    Inspect unified ctxguard + AgentShield + DBShield policy/vault/audit contract
   login --org <org> [opts]  Enroll workspace into hosted Control Plane with SSO/SCIM identity mapping
   sync [opts]               Sync telemetry, pull signed org policy bundle & send Context Debt digest
-  init [opts]               Auto-discover, wire & verify all 8 AI coding clients + SKILL.md & policy
-  stats                     Show cumulative token savings, USD saved & cache-hit analytics
 
-OPTIONS:
+COMMON OPTIONS:
   --max-tokens <n>          Maximum output token budget
   --session <id>            Session identifier for SHA-256 diff cache (default: default)
   --turn <n>                Explicit turn depth for adaptive token budgeting

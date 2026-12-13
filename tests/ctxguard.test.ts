@@ -15,9 +15,10 @@ import {
   runReplayBenchmark,
   verifySignedBenchmarkCard,
 } from "../src/bench/runner.js";
+import { HELP_TEXT } from "../src/cli/helpers.js";
 import { CheckpointManager } from "../src/core/checkpoint.js";
 import { CtxGuardEngine, platformPackageName } from "../src/core/engine.js";
-import { runDoctor } from "../src/doctor/checks.js";
+import { formatDoctorReport, runDoctor } from "../src/doctor/checks.js";
 import { createHandoffCapsule, verifyHandoffCapsule } from "../src/handoff/capsule.js";
 import {
   SUPPORTED_FLEET_CLIENTS,
@@ -571,6 +572,10 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.equal(doc.healthy, true);
     assert.ok(doc.checks.some((c) => c.name === "hmac_audit_ledger" && c.status === "ok"));
     assert.equal(typeof platformPackageName("linux", "x64"), "string");
+    assert.equal(platformPackageName("linux", "arm64"), "@ritualdev-lab/ctxguard-linux-arm64");
+    const docText = formatDoctorReport(doc);
+    assert.equal(docText.includes("Engine:"), true);
+    assert.equal(HELP_TEXT.includes("CORE COMMANDS (Start here):"), true);
   });
 
   it("folds OpenAPI, GraphQL, and DB query dumps with column stats and N=3 samples", async () => {
@@ -1247,7 +1252,12 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     assert.equal(rendered.includes('sha256 "abc123"'), true);
     assert.equal(rendered.includes('sha256 "def456"'), true);
 
-    for (const dir of ["ctxguard-linux-x64", "ctxguard-win32-x64", "ctxguard-darwin-arm64"]) {
+    for (const dir of [
+      "ctxguard-linux-x64",
+      "ctxguard-linux-arm64",
+      "ctxguard-win32-x64",
+      "ctxguard-darwin-arm64",
+    ]) {
       const pJson = JSON.parse(
         fs.readFileSync(path.resolve("packages", dir, "package.json"), "utf-8"),
       );

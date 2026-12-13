@@ -13,6 +13,7 @@ const injectOptionalDeps = args.includes("--inject-optional-deps");
 
 const PLATFORM_MAP = [
   { pkg: "ctxguard-linux-x64", exe: "" },
+  { pkg: "ctxguard-linux-arm64", exe: "" },
   { pkg: "ctxguard-win32-x64", exe: ".exe" },
   { pkg: "ctxguard-darwin-arm64", exe: "" },
 ];

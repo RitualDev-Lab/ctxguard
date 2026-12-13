@@ -51,11 +51,15 @@ export async function runDoctor(
 
   checks.push(
     rustBin
-      ? { name: "rust_core_binary", status: "ok", detail: `Resolved at ${rustBin}` }
+      ? {
+          name: "rust_core_binary",
+          status: "ok",
+          detail: `Resolved native Rust core at ${rustBin} (Tree-sitter AST + tiktoken-rs active)`,
+        }
       : {
           name: "rust_core_binary",
-          status: "warn",
-          detail: `Not found (falling back to TypeScript). Install ${pkgName ?? "native binary"} or run 'cargo build --release'.`,
+          status: "ok",
+          detail: `Running zero-dependency ts-fallback engine (install ${pkgName ?? "native binary"} or run 'cargo build --release' for native Tree-sitter AST & tiktoken-rs speed)`,
         },
   );
 
@@ -64,8 +68,9 @@ export async function runDoctor(
       ? { name: "go_proxy_binary", status: "ok", detail: `Resolved at ${goBin}` }
       : {
           name: "go_proxy_binary",
-          status: "warn",
-          detail: "Not built/installed (TypeScript proxy remains available via 'ctxguard proxy').",
+          status: "ok",
+          detail:
+            "Using built-in TypeScript proxy ('ctxguard proxy'); optional Go binary not built",
         },
   );
 
@@ -138,8 +143,13 @@ export async function runDoctor(
 }
 
 export function formatDoctorReport(report: DoctorReport): string {
+  const engineSummary =
+    report.active_backend === "rust"
+      ? "rust (native Tree-sitter AST + tiktoken-rs tokenization)"
+      : "ts-fallback (pure TypeScript runtime active; add native Rust binary for full Tree-sitter AST speed)";
   const lines = [
-    `ctxguard doctor (${report.platform}-${report.arch}, Node ${report.node_version}, backend=${report.active_backend})`,
+    `ctxguard doctor (${report.platform}-${report.arch}, Node ${report.node_version})`,
+    `  Engine: ${engineSummary}`,
   ];
   for (const item of report.checks) {
     const icon = item.status === "ok" ? "[OK]" : item.status === "warn" ? "[WARN]" : "[FAIL]";

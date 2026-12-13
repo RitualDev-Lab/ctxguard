@@ -22,6 +22,11 @@ jobs:
             goos: linux
             goarch: amd64
             ext: ""
+          - os: ubuntu-24.04-arm
+            pkg: ctxguard-linux-arm64
+            goos: linux
+            goarch: arm64
+            ext: ""
           - os: windows-latest
             pkg: ctxguard-win32-x64
             goos: windows
@@ -90,7 +95,7 @@ jobs:
       - name: Restore Staged Native Binaries & Inject optionalDependencies
         shell: bash
         run: |
-          for pkg in ctxguard-linux-x64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
+          for pkg in ctxguard-linux-x64 ctxguard-linux-arm64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
             if [ -d "packages-artifacts/${pkg}" ]; then
               mkdir -p "packages/${pkg}/bin"
               cp -r packages-artifacts/${pkg}/* "packages/${pkg}/bin/"
@@ -127,7 +132,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          for pkg in ctxguard-linux-x64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
+          for pkg in ctxguard-linux-x64 ctxguard-linux-arm64 ctxguard-win32-x64 ctxguard-darwin-arm64; do
             PLAT_NAME=$(node -p "require('./packages/${pkg}/package.json').name")
             PLAT_VER=$(node -p "require('./packages/${pkg}/package.json').version")
             if npm view "${PLAT_NAME}@${PLAT_VER}" version >/dev/null 2>&1; then
