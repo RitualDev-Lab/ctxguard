@@ -2,6 +2,10 @@
 
 All notable changes to `@ritualdev-lab/ctxguard` and `ritualdev-ctxguard` are documented here.
 
+## [0.1.5] - 2026-12-14
+- Added `bench --sample --markdown` shareable context savings summary card and refined the post-benchmark onboarding CTA.
+- Added `verify:pack` script (`npm run build && npm test && npm pack --dry-run`) and unit test coverage for `bench --sample --markdown`.
+
 ## [0.1.4] - 2026-12-14
 - Synchronized package, Rust workspace, Python SDK, MCP `server.json`, CLI `--version`, and documentation metadata to `0.1.4`, backed by `scripts/verify-version-sync.mjs`.
 - Fixed Rust `1.100.0` `clippy -D warnings` lints (`audit.rs`, `diagnostics.rs`, `lib.rs`) and Cargo `homepage` warning.
