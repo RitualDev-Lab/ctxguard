@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const FALLBACK_VERSION = "0.1.4";
+const FALLBACK_VERSION = "0.1.5";
 
 function resolvePackageVersion(): string {
   try {
