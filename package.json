@@ -22,7 +22,8 @@
     "lint": "biome check .",
     "format": "biome format --write .",
     "check": "biome check .",
-    "verify:versions": "node scripts/verify-version-sync.mjs"
+    "verify:versions": "node scripts/verify-version-sync.mjs",
+    "verify:pack": "npm run build && npm test && npm pack --dry-run"
   },
   "keywords": [
     "ctxguard",
