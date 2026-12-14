@@ -3,6 +3,7 @@ import path from "node:path";
 import { evaluateCiGate } from "../action/gate.js";
 import {
   buildSampleSessionTurns,
+  createSignedBenchmarkCard,
   distillGoldenTrajectory,
   exportShareArtifacts,
   formatBenchmarkReport,
@@ -10,7 +11,7 @@ import {
   runReplayBenchmark,
   verifySignedBenchmarkCard,
 } from "../bench/runner.js";
-import type { SignedBenchmarkCard } from "../bench/share-badge.js";
+import { type SignedBenchmarkCard, renderShareMarkdownCard } from "../bench/share-badge.js";
 import { CheckpointManager } from "../core/checkpoint.js";
 import type { CtxGuardEngine } from "../core/engine.js";
 import { formatDoctorReport, runDoctor } from "../doctor/checks.js";
@@ -251,14 +252,24 @@ export async function dispatchCliCommand(
         );
         return {};
       }
+      if (args.includes("--markdown")) {
+        const card = createSignedBenchmarkCard(report, {
+          repoLabel: getFlagValue(args, "--repo") ?? path.basename(process.cwd()),
+        });
+        console.log(renderShareMarkdownCard(card).trimEnd());
+        return {};
+      }
       if (args.includes("--json")) {
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(formatBenchmarkReport(report));
-        const nextStep = targetArg
-          ? `Next: run 'npx -y @ritualdev-lab/ctxguard bench ${targetArg} --distill --write' for a SKILL.md playbook, or 'npx -y @ritualdev-lab/ctxguard init --dry-run' to preview IDE wiring.`
-          : "Next: run 'npx -y @ritualdev-lab/ctxguard init --dry-run' to preview IDE wiring, or 'npx -y @ritualdev-lab/ctxguard wrap --max-tokens 2000 -- npm test' on your repo.";
-        console.log(`\nSaved $${report.estimated_usd_saved.toFixed(4)} — ${nextStep}`);
+        console.log(
+          `\nSaved $${report.estimated_usd_saved.toFixed(4)} — Shareable Markdown: npx -y @ritualdev-lab/ctxguard bench --sample --markdown (or --share)`,
+        );
+        const nextCmd = targetArg
+          ? `npx -y @ritualdev-lab/ctxguard bench ${targetArg} --distill --write`
+          : "npx -y @ritualdev-lab/ctxguard init --dry-run  # or: npx -y @ritualdev-lab/ctxguard wrap -- npm test";
+        console.log(`Next: ${nextCmd}`);
       }
       return {};
     }

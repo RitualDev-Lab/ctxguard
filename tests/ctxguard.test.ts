@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -576,6 +576,23 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     const docText = formatDoctorReport(doc);
     assert.equal(docText.includes("Engine:"), true);
     assert.equal(HELP_TEXT.includes("CORE COMMANDS (Start here):"), true);
+
+    const benchOut = execFileSync(process.execPath, ["dist/cli.js", "bench", "--sample"], {
+      cwd: path.resolve(import.meta.dirname, ".."),
+      encoding: "utf8",
+    });
+    assert.equal(benchOut.includes("Next: npx -y @ritualdev-lab/ctxguard init --dry-run"), true);
+
+    const benchMd = execFileSync(
+      process.execPath,
+      ["dist/cli.js", "bench", "--sample", "--markdown"],
+      {
+        cwd: path.resolve(import.meta.dirname, ".."),
+        encoding: "utf8",
+      },
+    );
+    assert.equal(benchMd.includes("Verified `ctxguard` Context Savings"), true);
+    assert.equal(benchMd.includes("| Tokens Reduced |"), true);
   });
 
   it("folds OpenAPI, GraphQL, and DB query dumps with column stats and N=3 samples", async () => {

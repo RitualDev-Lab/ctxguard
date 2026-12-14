@@ -59,6 +59,8 @@ COMMON OPTIONS:
   --upstream <url>          Upstream LLM API base URL (default: https://api.anthropic.com)
   --proxy <url>             Proxy URL for 'doctor' health ping (default: http://127.0.0.1:4870)
   --sample                  Run built-in multi-turn session fixture in 'bench'
+  --markdown                Print a shareable Markdown summary card in 'bench'
+  --share                   Write signed SVG/JSON/Markdown benchmark artifacts in 'bench'
   --type <path|command>     Target type for 'policy check' (default: path)
   --write                   Write generated SKILL.md to disk in 'skill' command
   --policy                  Write starter ctxguard.toml policy file during 'init'
