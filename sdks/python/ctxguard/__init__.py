@@ -20,4 +20,4 @@ __all__ = [
     "verify_audit_chain",
 ]
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
