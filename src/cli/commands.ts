@@ -586,7 +586,7 @@ export async function dispatchCliCommand(
     }
     case "login": {
       const org = getFlagValue(args, "--org");
-      const url = getFlagValue(args, "--url") ?? "https://cloud.ctxguard.io";
+      const url = getFlagValue(args, "--url") ?? "https://shield.ritualdev.in";
       if (!org) {
         console.error(
           "Usage: ctxguard login --org <org-slug> [--url <url>] [--team <team>] [--sso <email>] [--scim <id>]",

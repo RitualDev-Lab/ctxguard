@@ -1,7 +1,13 @@
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import type { CtxGuardEngine } from "../core/engine.js";
-import { fetchAndApplyPolicyBundle } from "../security/policy-bundle.js";
+import {
+  type SignedPolicyBundle,
+  applySignedPolicyBundle,
+  fetchAndApplyPolicyBundle,
+} from "../security/policy-bundle.js";
+import { parsePolicyToml } from "../security/policy.js";
 import { stripTrailingSlashes } from "../utils/string.js";
 import { type ContextDebtReport, analyzeContextDebt } from "./context-debt.js";
 
@@ -17,7 +23,9 @@ export interface ControlPlaneEnrollment {
   org: string;
   identity: SsoScimIdentity;
   token_env: string;
+  token?: string;
   enrolled_at: string;
+  source?: "workspace" | "mdm" | "agentshield";
 }
 
 export interface TelemetrySyncPayload {
@@ -59,16 +67,81 @@ export function enrollmentPath(workspaceDir = process.cwd()): string {
   return path.join(workspaceDir, ".ctxguard", "cloud.json");
 }
 
+export function getMdmEnrollmentPath(): string {
+  if (process.env.RITUALDEV_MDM_PATH) {
+    return process.env.RITUALDEV_MDM_PATH;
+  }
+  if (process.platform === "win32") {
+    const programData = process.env.ProgramData || "C:\\ProgramData";
+    return path.join(programData, "RitualDev", "enroll.json");
+  }
+  return "/etc/ritualdev/enroll.json";
+}
+
+function readJsonRecord(filePath: string): Record<string, unknown> | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf-8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 export function loadControlPlaneEnrollment(
   workspaceDir = process.cwd(),
 ): ControlPlaneEnrollment | null {
   const file = enrollmentPath(workspaceDir);
-  if (!fs.existsSync(file)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(file, "utf-8")) as ControlPlaneEnrollment;
-  } catch {
-    return null;
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf-8")) as ControlPlaneEnrollment;
+      return { ...parsed, source: "workspace" };
+    } catch {
+      return null;
+    }
   }
+
+  // Fallback 1: System-wide MDM enrollment (/etc/ritualdev/enroll.json or %ProgramData%\RitualDev\enroll.json)
+  const mdm = readJsonRecord(getMdmEnrollmentPath());
+  const mdmOrg = String(mdm?.orgId || mdm?.org || "").trim();
+  if (mdmOrg) {
+    return {
+      version: 1,
+      control_plane_url: stripTrailingSlashes(
+        String(mdm?.endpoint || "https://shield.ritualdev.in"),
+      ),
+      org: mdmOrg,
+      identity: resolveSsoIdentity({
+        ssoSubject: typeof mdm?.ssoSubject === "string" ? mdm.ssoSubject : undefined,
+        team: typeof mdm?.team === "string" ? mdm.team : undefined,
+      }),
+      token_env: "CTXGUARD_CLOUD_TOKEN",
+      ...(typeof mdm?.token === "string" && mdm.token.trim() ? { token: mdm.token.trim() } : {}),
+      enrolled_at: String(mdm?.enrolledAt || new Date().toISOString()),
+      source: "mdm",
+    };
+  }
+
+  // Fallback 2: Shared ~/.agentshield/credentials.json on developer workstation
+  const asCreds = readJsonRecord(path.join(homedir(), ".agentshield", "credentials.json"));
+  const asOrg = String(asCreds?.orgId || "").trim();
+  if (asOrg) {
+    return {
+      version: 1,
+      control_plane_url: stripTrailingSlashes(
+        String(asCreds?.endpoint || "https://shield.ritualdev.in"),
+      ),
+      org: asOrg,
+      identity: resolveSsoIdentity({}),
+      token_env: "AGENTSHIELD_TOKEN",
+      ...(typeof asCreds?.token === "string" && asCreds.token.trim()
+        ? { token: asCreds.token.trim() }
+        : {}),
+      enrolled_at: String(asCreds?.lastLogin || new Date().toISOString()),
+      source: "agentshield",
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -130,7 +203,12 @@ export async function syncWithControlPlane(
     throw new Error("Workspace is not enrolled in a control plane. Run 'ctxguard login' first.");
   }
 
-  const token = options.token ?? process.env[enrolled.token_env];
+  const token =
+    options.token?.trim() ||
+    process.env[enrolled.token_env]?.trim() ||
+    process.env.AGENTSHIELD_TOKEN?.trim() ||
+    process.env.CTXGUARD_CLOUD_TOKEN?.trim() ||
+    enrolled.token;
   const payload: TelemetrySyncPayload = {
     org: enrolled.org,
     identity: enrolled.identity,
@@ -139,7 +217,10 @@ export async function syncWithControlPlane(
     audit_sources: engine.audit.summarizeBySource(),
   };
 
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    "x-agentshield-org": enrolled.org,
+  };
   if (token) headers.Authorization = `Bearer ${token}`;
 
   const res = await fetch(`${enrolled.control_plane_url}/api/v1/telemetry/ingest`, {
@@ -149,9 +230,28 @@ export async function syncWithControlPlane(
     signal: AbortSignal.timeout(5000),
   });
 
+  const responseBody = (await res
+    .clone()
+    .json()
+    .catch(() => null)) as {
+    policy_toml?: string;
+    policy_bundle?: SignedPolicyBundle;
+  } | null;
+
   let policyUpdated = false;
   if (options.policyUrl) {
     await fetchAndApplyPolicyBundle(options.policyUrl, workspaceDir, options.policySecret);
+    policyUpdated = true;
+  } else if (res.ok && responseBody?.policy_bundle) {
+    applySignedPolicyBundle(workspaceDir, responseBody.policy_bundle, options.policySecret);
+    policyUpdated = true;
+  } else if (
+    res.ok &&
+    typeof responseBody?.policy_toml === "string" &&
+    responseBody.policy_toml.trim()
+  ) {
+    parsePolicyToml(responseBody.policy_toml);
+    fs.writeFileSync(path.join(workspaceDir, "ctxguard.toml"), responseBody.policy_toml, "utf-8");
     policyUpdated = true;
   }
 

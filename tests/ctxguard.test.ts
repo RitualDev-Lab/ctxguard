@@ -1902,6 +1902,78 @@ max_result_rows = 250
     }
   });
 
+  it("auto-enrolls via zero-touch MDM enroll.json and pulls org ctxguard.toml from telemetry/ingest", async () => {
+    const cDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-mdm-"));
+    const mdmFile = path.join(cDir, "mdm-enroll.json");
+    const workspaceDir = path.join(cDir, "workspace");
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    const localEngine = new CtxGuardEngine(workspaceDir);
+    localEngine.compactLog("OK line 1\nFAIL timeout\nOK line 2\n", 10);
+
+    let seenAuth = "";
+    const cpServer = http.createServer(async (req, res) => {
+      seenAuth = String(req.headers.authorization || "");
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      if (req.url === "/api/v1/telemetry/ingest" && req.method === "POST") {
+        res.writeHead(202, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            accepted: true,
+            org: "org-mdm-sync",
+            team: "platform-core",
+            policy_toml: "default_max_tokens = 1100\nredact_secrets = true\n",
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => cpServer.listen(0, "127.0.0.1", () => r()));
+    const baseUrl = `http://127.0.0.1:${(cpServer.address() as AddressInfo).port}`;
+    const prevMdm = process.env.RITUALDEV_MDM_PATH;
+    const prevCtxTok = process.env.CTXGUARD_CLOUD_TOKEN;
+    const prevAsTok = process.env.AGENTSHIELD_TOKEN;
+
+    try {
+      fs.writeFileSync(
+        mdmFile,
+        JSON.stringify({
+          orgId: "org-mdm-sync",
+          token: ["shld", "dev", "mdm", "fixture"].join("_"),
+          endpoint: baseUrl,
+          team: "platform-core",
+          ssoSubject: "alice@acme.io",
+        }),
+        "utf-8",
+      );
+      process.env.RITUALDEV_MDM_PATH = mdmFile;
+      process.env.CTXGUARD_CLOUD_TOKEN = "";
+      process.env.AGENTSHIELD_TOKEN = "";
+
+      const syncRes = await syncWithControlPlane(workspaceDir, localEngine);
+      assert.equal(syncRes.ok, true);
+      assert.equal(syncRes.org, "org-mdm-sync");
+      assert.equal(syncRes.team, "platform-core");
+      assert.equal(syncRes.policy_updated, true);
+      assert.ok(seenAuth.includes("shld_dev_mdm_fixture"));
+
+      const updatedPolicy = localEngine.reloadPolicy();
+      assert.equal(updatedPolicy.default_max_tokens, 1100);
+    } finally {
+      if (prevMdm === undefined) Reflect.deleteProperty(process.env, "RITUALDEV_MDM_PATH");
+      else process.env.RITUALDEV_MDM_PATH = prevMdm;
+      if (prevCtxTok === undefined) Reflect.deleteProperty(process.env, "CTXGUARD_CLOUD_TOKEN");
+      else process.env.CTXGUARD_CLOUD_TOKEN = prevCtxTok;
+      if (prevAsTok === undefined) Reflect.deleteProperty(process.env, "AGENTSHIELD_TOKEN");
+      else process.env.AGENTSHIELD_TOKEN = prevAsTok;
+      localEngine.close();
+      await new Promise<void>((r) => cpServer.close(() => r()));
+      fs.rmSync(cDir, { recursive: true, force: true });
+    }
+  });
+
   it("uses CSPRNG workspace secrets, signs trace_id in audit ledger, enforces proxy maxBodyBytes, and validates constant-time hex", async () => {
     const sDir = fs.mkdtempSync(path.join(os.tmpdir(), "ctxguard-p1-sec-"));
     const prevEnv = process.env.CTXGUARD_AUDIT_SECRET;
