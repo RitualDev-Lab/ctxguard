@@ -65,6 +65,7 @@ COMMON OPTIONS:
   --write                   Write generated SKILL.md to disk in 'skill' command
   --policy                  Write starter ctxguard.toml policy file during 'init'
   --claude-global           Install hook into ~/.claude/settings.json during 'init'
+  --all-users               Scan & configure all local OS user profiles for MDM fleet rollout
   --all                     Wire every supported client (Cursor, Windsurf, Cline/Roo, OpenCode, Copilot, Codex, Antigravity)
   --clients <list>          Comma-separated client IDs for 'init'
   --dry-run                 Preview fleet onboarding changes without writing files
