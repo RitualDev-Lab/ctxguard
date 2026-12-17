@@ -40,6 +40,8 @@ export interface FleetInitOptions {
   platform?: NodeJS.Platform;
   claudeGlobal?: boolean;
   wireAll?: boolean;
+  allUsers?: boolean;
+  userHomes?: string[];
   clients?: FleetClientId[];
   dryRun?: boolean;
   skill?: boolean;
@@ -686,6 +688,100 @@ export function formatFleetReport(report: FleetInitReport): string {
     lines.push(`  ${tag} ${client.name} (${client.id}): ${client.config_path} — ${client.detail}`);
   }
   return lines.join("\n");
+}
+
+const WIN_SYSTEM_PROFILES = new Set([
+  "public",
+  "default",
+  "default user",
+  "all users",
+  "defaultapppool",
+]);
+
+/**
+ * Discovers user home profiles across the workstation for zero-touch MDM enrollment.
+ */
+export function discoverMultiUserHomes(
+  options: {
+    allUsers?: boolean;
+    userHomes?: string[];
+    platform?: NodeJS.Platform;
+  } = {},
+): string[] {
+  if (options.userHomes && options.userHomes.length > 0) {
+    return Array.from(new Set(options.userHomes.filter((h) => fs.existsSync(h))));
+  }
+  const targetPlatform = options.platform ?? process.platform;
+  const homes = new Set<string>();
+  if (fs.existsSync(os.homedir())) homes.add(os.homedir());
+  const isAdmin =
+    targetPlatform === "win32"
+      ? (process.env.USERNAME || "").toUpperCase() === "SYSTEM"
+      : typeof process.getuid === "function" && process.getuid() === 0;
+  if (!(options.allUsers ?? isAdmin)) return Array.from(homes);
+
+  const root =
+    targetPlatform === "win32"
+      ? path.dirname(os.homedir() || "C:\\Users\\Default")
+      : targetPlatform === "darwin"
+        ? "/Users"
+        : "/home";
+  try {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const lower = entry.name.toLowerCase();
+      if (targetPlatform === "win32" && WIN_SYSTEM_PROFILES.has(lower)) continue;
+      if (targetPlatform === "darwin" && lower === "shared") continue;
+      if (targetPlatform === "linux" && lower === "lost+found") continue;
+      homes.add(path.join(root, entry.name));
+    }
+  } catch {
+    // non-fatal
+  }
+  return Array.from(homes);
+}
+
+/**
+ * Zero-touch multi-user onboarding for MDM: wires global AI clients per user profile without creating workspace files.
+ */
+export function discoverMultiUserFleet(options: FleetInitOptions = {}): FleetInitReport {
+  const homes = discoverMultiUserHomes({
+    allUsers: options.allUsers ?? true,
+    userHomes: options.userHomes,
+    platform: options.platform,
+  });
+  const combinedClients: FleetClientResult[] = [];
+  const installedFiles = new Set<string>();
+
+  for (const home of homes) {
+    const rep = discoverAndWireFleet(home, {
+      ...options,
+      homeDir: home,
+      claudeGlobal: true,
+      skill: false,
+      policy: false,
+    });
+    for (const c of rep.clients) {
+      combinedClients.push(c);
+    }
+    for (const f of rep.installed_files) {
+      installedFiles.add(f);
+    }
+  }
+
+  return {
+    workspace_dir: homes.join(", "),
+    dry_run: options.dryRun ?? false,
+    clients: combinedClients,
+    installed_files: [...installedFiles],
+    summary: {
+      total_supported: combinedClients.length,
+      discovered: combinedClients.filter((r) => r.detected).length,
+      wired: combinedClients.filter((r) => r.wired).length,
+      verified: combinedClients.filter((r) => r.verified).length,
+      skipped: combinedClients.filter((r) => r.status === "skipped").length,
+    },
+  };
 }
 
 export const SUPPORTED_FLEET_CLIENTS: FleetClientId[] = CLIENT_TARGETS.map((c) => c.id);

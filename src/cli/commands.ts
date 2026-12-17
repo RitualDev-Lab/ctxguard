@@ -26,6 +26,7 @@ import { PersistentSemanticIndex } from "../index/semantic-index.js";
 import {
   type FleetClientId,
   discoverAndWireFleet,
+  discoverMultiUserFleet,
   formatFleetReport,
 } from "../integrations/fleet.js";
 import { regexReplaceAstScoped, renameSymbolAcrossWorkspace } from "../mcp/refactor.js";
@@ -571,14 +572,22 @@ export async function dispatchCliCommand(
             .map((c) => c.trim())
             .filter(Boolean) as FleetClientId[])
         : undefined;
-      const report = discoverAndWireFleet(process.cwd(), {
-        claudeGlobal: args.includes("--claude-global"),
-        wireAll: args.includes("--all"),
-        clients,
-        dryRun: args.includes("--dry-run"),
-        skill: true,
-        policy: args.includes("--policy"),
-      });
+      const allUsers = args.includes("--all-users");
+      const report = allUsers
+        ? discoverMultiUserFleet({
+            allUsers: true,
+            wireAll: args.includes("--all"),
+            clients,
+            dryRun: args.includes("--dry-run"),
+          })
+        : discoverAndWireFleet(process.cwd(), {
+            claudeGlobal: args.includes("--claude-global"),
+            wireAll: args.includes("--all"),
+            clients,
+            dryRun: args.includes("--dry-run"),
+            skill: true,
+            policy: args.includes("--policy"),
+          });
       console.log(
         args.includes("--json") ? JSON.stringify(report, null, 2) : formatFleetReport(report),
       );
