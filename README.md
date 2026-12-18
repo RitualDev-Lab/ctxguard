@@ -1,6 +1,6 @@
 # ctxguard ⚡
 
-> **Open-source LLM Context Optimization, Security & Prompt-Cache Gateway (`v0.1.6`)**  
+> **Open-source LLM Context Optimization, Security & Prompt-Cache Gateway (`v0.1.7`)**  
 > **TL;DR:** `ctxguard` sits between AI coding agents (Claude Code, Cursor, Windsurf, Cline, Copilot, Codex CLI, Antigravity) and your codebase or LLM APIs to **compact verbose logs and file reads (`>70%` in sample benchmarks)**, preserve deterministic **KV prompt-cache hits**, redact recognized **`.env` secrets and API keys** pre-ingestion, and record actions in an append-only **HMAC-SHA256 audit chain**.
 
 [![CI](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml/badge.svg)](https://github.com/RitualDev-Lab/ctxguard/actions/workflows/ci.yml)
@@ -140,10 +140,10 @@ cd deploy && docker compose up -d
 # Or deploy to Kubernetes via Helm chart:
 helm install ctxguard ./deploy/helm/ctxguard
 ```
-Use **[`RitualDev-Lab/ctxguard@v0.1.6`](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)** ([action.yml](action.yml)) in GitHub Actions workflows to compact failing CI logs into a single sticky PR comment, annotate policy/blob violations inline, and gate PRs:
+Use **[`RitualDev-Lab/ctxguard@v0.1.7`](https://github.com/marketplace/actions/ctxguard-ci-log-compactor-context-gate)** ([action.yml](action.yml)) in GitHub Actions workflows to compact failing CI logs into a single sticky PR comment, annotate policy/blob violations inline, and gate PRs:
 
 ```yaml
-- uses: RitualDev-Lab/ctxguard@v0.1.6
+- uses: RitualDev-Lab/ctxguard@v0.1.7
   if: always()
   with:
     log-path: "test-output.log"
