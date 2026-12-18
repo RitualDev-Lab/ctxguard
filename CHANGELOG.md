@@ -2,6 +2,9 @@
 
 All notable changes to `@ritualdev-lab/ctxguard` and `ritualdev-ctxguard` are documented here.
 
+## [0.1.7] - 2026-12-18
+- Added `--all-users` MDM fleet auto-discovery (`discoverMultiUserHomes`, `discoverMultiUserFleet`) and global IDE wiring to `ctxguard init` (`src/integrations/fleet.ts`, `src/cli/commands.ts`).
+
 ## [0.1.6] - 2026-12-16
 - Defaulted cloud control plane endpoint to `https://shield.ritualdev.in`, added zero-touch MDM `enroll.json` discovery (`/etc/ritualdev/enroll.json` and `%ProgramData%\RitualDev\enroll.json`), and applied returned org `ctxguard.toml` policy bundles on `login`/`sync`.
 
