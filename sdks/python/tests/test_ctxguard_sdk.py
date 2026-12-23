@@ -18,6 +18,43 @@ class CtxGuardSdkTests(unittest.TestCase):
         self.assertIn("[REDACTED:aws_access_key]", report.text)
         self.assertIn("[REDACTED:github_token]", report.text)
 
+    def test_redact_secrets_masks_env_prefixed_json_and_bare_assignments(self) -> None:
+        raw = "\n".join(
+            [
+                "MY_SERVICE_API_KEY=Xk9pL2mQ7vR4tW8zB1nC6yD3",
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                'DATABASE_PASSWORD="P4ssw0rdValueWithHighEntropy99"',
+                '{"api_key":"Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr","password":"Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji"}',
+                "api_key: Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk",
+                "GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234",
+                "tokenizer_model=claude-3-5-sonnet-20241022",
+                "public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De",
+                "MY_API_KEY=your_lowercase_placeholder_key_value",
+            ]
+        )
+        report = redact_secrets(raw)
+        self.assertGreaterEqual(report.redactions_count, 7)
+        for leaked in (
+            "Xk9pL2mQ7vR4tW8zB1nC6yD3",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "P4ssw0rdValueWithHighEntropy99",
+            "Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr",
+            "Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji",
+            "Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk",
+            "ghp_1234567890",
+        ):
+            self.assertNotIn(leaked, report.text)
+        self.assertIn("[REDACTED:high_entropy_secret]", report.text)
+        self.assertIn("[REDACTED:github_token]", report.text)
+        self.assertIn("high_entropy_secret", report.redacted_types)
+        self.assertIn("tokenizer_model=claude-3-5-sonnet-20241022", report.text)
+        self.assertIn("public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De", report.text)
+        self.assertIn("MY_API_KEY=your_lowercase_placeholder_key_value", report.text)
+
+        second = redact_secrets(report.text)
+        self.assertEqual(second.redactions_count, 0)
+        self.assertEqual(second.text, report.text)
+
     def test_align_prompt_payload_sorts_tools_and_injects_breakpoints(self) -> None:
         payload = {
             "system": "System instructions for enterprise engineering workflows. " * 10,

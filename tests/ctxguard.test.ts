@@ -52,6 +52,7 @@ import {
   parsePolicyToml,
   resolveContainedRealPath,
 } from "../src/security/policy.js";
+import { redactSecrets } from "../src/security/redact.js";
 import { timingSafeEqualHex } from "../src/security/secret.js";
 import { optimizePolicyFromLogs } from "../src/security/tuner.js";
 import { SessionSecretVault } from "../src/security/vault.js";
@@ -881,6 +882,63 @@ blocked_commands = ["rm -rf /", "curl * | sh"]
     });
     assert.equal(aligned.stats.firewall_triggers, 1);
     assert.equal(aligned.stats.zero_width_stripped, 2);
+  });
+
+  it("redacts env-prefixed, JSON-quoted, YAML, and bare assigned secrets without breaking benign text", () => {
+    const sample = [
+      "MY_SERVICE_API_KEY=Xk9pL2mQ7vR4tW8zB1nC6yD3",
+      "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      'DATABASE_PASSWORD="P4ssw0rdValueWithHighEntropy99"',
+      '{"api_key":"Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr","password":"Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji"}',
+      '{\\"api_key\\":\\"Ec7Fd9Gh1Jk3Lm5Np7Qr9St1Uv\\"}',
+      "api_key: Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk",
+      "GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234",
+      "tokenizer_model=claude-3-5-sonnet-20241022",
+      "public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De",
+      "MY_API_KEY=your_lowercase_placeholder_key_value",
+      "MY_SECRET=YOUR_UPPERCASE_PLACEHOLDER_KEY_VALUE",
+    ].join("\n");
+
+    const hits = scanHighEntropySecrets(sample);
+    assert.equal(hits.length, 8);
+    assert.equal(
+      hits.some((h) => h.match.includes("claude-3-5-sonnet") || h.match.includes("Mn9Pq7Rs5")),
+      false,
+    );
+
+    const report = redactSecrets(sample);
+    assert.equal(report.redactions_count >= 8, true);
+    for (const leaked of [
+      "Xk9pL2mQ7vR4tW8zB1nC6yD3",
+      "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      "P4ssw0rdValueWithHighEntropy99",
+      "Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr",
+      "Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji",
+      "Ec7Fd9Gh1Jk3Lm5Np7Qr9St1Uv",
+      "Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk",
+      "ghp_1234567890",
+    ]) {
+      assert.equal(report.text.includes(leaked), false, `leaked: ${leaked}`);
+    }
+    assert.equal(report.text.includes("[REDACTED:HIGH_ENTROPY_SECRET]"), true);
+    assert.equal(report.text.includes("[REDACTED:GITHUB_TOKEN]"), true);
+    assert.equal(report.text.includes("tokenizer_model=claude-3-5-sonnet-20241022"), true);
+    assert.equal(report.text.includes("public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De"), true);
+    assert.equal(report.text.includes("MY_API_KEY=your_lowercase_placeholder_key_value"), true);
+    assert.equal(report.text.includes("MY_SECRET=YOUR_UPPERCASE_PLACEHOLDER_KEY_VALUE"), true);
+
+    // Idempotent on already-redacted text
+    const second = redactSecrets(report.text);
+    assert.equal(second.redactions_count, 0);
+    assert.equal(second.text, report.text);
+
+    // JSON remains valid after redaction
+    const jsonRedacted = redactSecrets(
+      '{"api_key":"Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr","password":"Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji"}',
+    );
+    const parsed = JSON.parse(jsonRedacted.text) as Record<string, string>;
+    assert.equal(parsed.api_key, "[REDACTED:HIGH_ENTROPY_SECRET]");
+    assert.equal(parsed.password, "[REDACTED:HIGH_ENTROPY_SECRET]");
   });
 
   it("tunes policy rules from audit/metrics hotspots, verifies signed bundles, and formats SIEM payloads", async () => {

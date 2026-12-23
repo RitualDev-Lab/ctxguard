@@ -31,8 +31,16 @@ const INJECTION_RULES: Array<{ name: string; regex: RegExp }> = [
 ];
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+// Disjoint character classes keep matching linear-time (no polynomial ReDoS backtracking).
 const ASSIGNED_SECRET_RE =
-  /\b(?:secret|token|api[_-]?key|auth[_-]?key|password|passwd|credential)\s*[:=]\s*['"]?([A-Za-z0-9+/_=-]{20,})['"]?/gi;
+  /(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{3,128})(?:\\?['"])?\s*[:=]\s*(?:\\?['"])?([A-Za-z0-9+/_=-]{20,})/g;
+const SECRET_KEY_SEGMENT_RE =
+  /(?:^|[_-])(?:secret|token|api[_-]?key|auth[_-]?key|access[_-]?key|password|passwd|credentials?)(?:$|[_-])/;
+
+function isSecretKeyName(key: string): boolean {
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return SECRET_KEY_SEGMENT_RE.test(normalized);
+}
 
 /**
  * Computes exact Shannon entropy (bits per character).
@@ -72,9 +80,12 @@ export function scanHighEntropySecrets(input: string, minEntropy = 3.5): HighEnt
   ASSIGNED_SECRET_RE.lastIndex = 0;
   let am = ASSIGNED_SECRET_RE.exec(input);
   while (am) {
-    const secretVal = am[1];
+    const keyName = am[1];
+    const secretVal = am[2];
     if (
+      keyName &&
       secretVal &&
+      isSecretKeyName(keyName) &&
       !secretVal.startsWith("[REDACTED:") &&
       !secretVal.startsWith("<<CTX_SECRET_")
     ) {

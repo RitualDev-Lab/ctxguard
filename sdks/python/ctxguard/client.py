@@ -40,6 +40,40 @@ _SECRET_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ),
 ]
 
+_ASSIGNED_SECRET_RE = re.compile(
+    r"""(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{3,128})(?:\\?['"])?\s*[:=]\s*(?:\\?['"])?([A-Za-z0-9+/_=-]{20,})"""
+)
+_SECRET_KEY_SEGMENT_RE = re.compile(
+    r"(?:^|[_-])(?:secret|token|api[_-]?key|auth[_-]?key|access[_-]?key|password|passwd|credentials?)(?:$|[_-])"
+)
+
+
+def shannon_entropy(text: str) -> float:
+    """Computes exact Shannon entropy (bits per character)."""
+    if not text:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in text:
+        counts[ch] = counts.get(ch, 0) + 1
+    length = len(text)
+    entropy = 0.0
+    for count in counts.values():
+        p = count / length
+        entropy -= p * math.log2(p)
+    return round(entropy * 1000) / 1000
+
+
+def _is_secret_key_name(key: str) -> bool:
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key).lower()
+    return bool(_SECRET_KEY_SEGMENT_RE.search(normalized))
+
+
+def _has_mixed_charset(value: str) -> bool:
+    has_upper = any("A" <= ch <= "Z" for ch in value)
+    has_lower = any("a" <= ch <= "z" for ch in value)
+    has_digit = any("0" <= ch <= "9" for ch in value)
+    return (has_upper and has_lower) or ((has_upper or has_lower) and has_digit)
+
 
 @dataclass
 class RedactionReport:
@@ -56,7 +90,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def redact_secrets(text: str) -> RedactionReport:
-    """Redacts API keys, private keys, bearer headers, and DB credentials before prompt ingestion."""
+    """Redacts API keys, private keys, bearer headers, DB credentials, and high-entropy assigned secrets."""
     current = text
     total = 0
     seen: list[str] = []
@@ -68,6 +102,26 @@ def redact_secrets(text: str) -> RedactionReport:
         if name not in seen:
             seen.append(name)
         current = pattern.sub(replacement, current)
+
+    entropy_vals: list[str] = []
+    for match in _ASSIGNED_SECRET_RE.finditer(current):
+        key_name, secret_val = match.group(1), match.group(2)
+        if not _is_secret_key_name(key_name):
+            continue
+        if secret_val.startswith("[REDACTED:") or secret_val.startswith("<<CTX_SECRET_"):
+            continue
+        if shannon_entropy(secret_val) >= 3.5 and _has_mixed_charset(secret_val):
+            if secret_val not in entropy_vals:
+                entropy_vals.append(secret_val)
+
+    for secret_val in entropy_vals:
+        occurrences = current.count(secret_val)
+        if occurrences > 0:
+            current = current.replace(secret_val, "[REDACTED:high_entropy_secret]")
+            total += occurrences
+            if "high_entropy_secret" not in seen:
+                seen.append("high_entropy_secret")
+
     return RedactionReport(text=current, redactions_count=total, redacted_types=sorted(seen))
 
 

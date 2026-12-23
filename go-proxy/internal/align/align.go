@@ -31,6 +31,63 @@ var secretRules = []secretRule{
 	{name: "db_uri_password", re: regexp.MustCompile(`\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis)://[^:\s/@]+:[^@\s]+@`)},
 }
 
+var (
+	assignedSecretRE   = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{3,128})(?:\\?['"])?\s*[:=]\s*(?:\\?['"])?([A-Za-z0-9+/_=-]{20,})`)
+	secretKeySegmentRE = regexp.MustCompile(`(?:^|[_-])(?:secret|token|api[_-]?key|auth[_-]?key|access[_-]?key|password|passwd|credentials?)(?:$|[_-])`)
+)
+
+func shannonEntropy(input string) float64 {
+	if input == "" {
+		return 0
+	}
+	freq := make(map[rune]int)
+	total := 0
+	for _, ch := range input {
+		freq[ch]++
+		total++
+	}
+	var entropy float64
+	n := float64(total)
+	for _, c := range freq {
+		p := float64(c) / n
+		entropy -= p * math.Log2(p)
+	}
+	return math.Round(entropy*1000) / 1000
+}
+
+func isSecretKeyName(key string) bool {
+	var b strings.Builder
+	b.Grow(len(key) + 4)
+	prevLowerOrDigit := false
+	for _, ch := range key {
+		if ch >= 'A' && ch <= 'Z' && prevLowerOrDigit {
+			b.WriteByte('_')
+		}
+		if ch >= 'A' && ch <= 'Z' {
+			b.WriteRune(ch + ('a' - 'A'))
+		} else {
+			b.WriteRune(ch)
+		}
+		prevLowerOrDigit = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+	}
+	return secretKeySegmentRE.MatchString(b.String())
+}
+
+func hasMixedCharset(val string) bool {
+	var hasUpper, hasLower, hasDigit bool
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+	}
+	return (hasUpper && hasLower) || ((hasUpper || hasLower) && hasDigit)
+}
+
 // PayloadStats records the prefix alignment & redaction impact of a proxy request.
 type PayloadStats struct {
 	RawTokens           int      `json:"raw_tokens"`
@@ -99,6 +156,34 @@ func RedactSecrets(input string) (string, int, []string) {
 			placeholder = "Bearer [REDACTED:bearer_header]"
 		}
 		out = rule.re.ReplaceAllString(out, placeholder)
+	}
+
+	var entropyReplacements []string
+	seenVals := map[string]struct{}{}
+	for _, sub := range assignedSecretRE.FindAllStringSubmatch(out, -1) {
+		if len(sub) < 3 {
+			continue
+		}
+		keyName, val := sub[1], sub[2]
+		if !isSecretKeyName(keyName) {
+			continue
+		}
+		if strings.HasPrefix(val, "[REDACTED:") || strings.HasPrefix(val, "<<CTX_SECRET_") {
+			continue
+		}
+		if shannonEntropy(val) >= 3.5 && hasMixedCharset(val) {
+			if _, ok := seenVals[val]; !ok {
+				seenVals[val] = struct{}{}
+				entropyReplacements = append(entropyReplacements, val)
+			}
+		}
+	}
+	for _, secretVal := range entropyReplacements {
+		if count := strings.Count(out, secretVal); count > 0 {
+			out = strings.ReplaceAll(out, secretVal, "[REDACTED:high_entropy_secret]")
+			total += count
+			seen["high_entropy_secret"] = struct{}{}
+		}
 	}
 
 	types := make([]string, 0, len(seen))
