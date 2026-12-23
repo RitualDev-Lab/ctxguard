@@ -4,11 +4,17 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      use_release_assets:
+        description: "Reuse prebuilt native archives from matching GitHub Release v<version>"
+        type: boolean
+        default: false
 
 permissions: read-all
 
 jobs:
   build-native:
+    if: inputs.use_release_assets != true
     name: Build Platform Native Binaries (${{ matrix.pkg }})
     runs-on: ${{ matrix.os }}
     permissions:
@@ -67,6 +73,7 @@ jobs:
 
   publish-npm:
     needs: build-native
+    if: always() && (needs.build-native.result == 'success' || inputs.use_release_assets == true)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,9 +88,24 @@ jobs:
           cache: "npm"
 
       - name: Download Platform Binary Artifacts
+        if: inputs.use_release_assets != true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: packages-artifacts
+
+      - name: Download Native Binaries from GitHub Release
+        if: inputs.use_release_assets == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          mkdir -p /tmp/release-bins packages-artifacts/ctxguard-linux-x64 packages-artifacts/ctxguard-linux-arm64 packages-artifacts/ctxguard-win32-x64 packages-artifacts/ctxguard-darwin-arm64
+          gh release download "v${VER}" --dir /tmp/release-bins --pattern "ctxguard-*.tar.gz" --pattern "ctxguard-*.zip"
+          tar -xzf /tmp/release-bins/ctxguard-linux-x86_64.tar.gz -C packages-artifacts/ctxguard-linux-x64
+          tar -xzf /tmp/release-bins/ctxguard-linux-arm64.tar.gz -C packages-artifacts/ctxguard-linux-arm64
+          tar -xzf /tmp/release-bins/ctxguard-macos-arm64.tar.gz -C packages-artifacts/ctxguard-darwin-arm64
+          unzip -o /tmp/release-bins/ctxguard-windows-x86_64.zip -d packages-artifacts/ctxguard-win32-x64
+          chmod 755 packages-artifacts/ctxguard-linux-x64/* packages-artifacts/ctxguard-linux-arm64/* packages-artifacts/ctxguard-darwin-arm64/*
 
       - name: Install, Lint, Build, and Test
         run: |
