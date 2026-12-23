@@ -1,0 +1,62 @@
+name: Rust Crate (ctxguard-core) CI & Crates.io Publish
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ctxguard-core/**"
+      - ".github/workflows/publish-rust.yml"
+    tags:
+      - "rust-v*"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/ctxguard-core/**"
+      - ".github/workflows/publish-rust.yml"
+  workflow_dispatch:
+
+permissions: read-all
+
+jobs:
+  test-rust:
+    name: Test ctxguard-core Crate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Run Cargo Tests & Package Check
+        run: |
+          cargo test --workspace --verbose
+          cargo package -p ctxguard-core --allow-dirty --list
+
+  publish-crate:
+    name: Publish ctxguard-core to crates.io
+    needs: [test-rust]
+    if: startsWith(github.ref, 'refs/tags/rust-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Publish Crate
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io upload."
+            exit 1
+          fi
+          cargo publish -p ctxguard-core --token "$CARGO_REGISTRY_TOKEN"
