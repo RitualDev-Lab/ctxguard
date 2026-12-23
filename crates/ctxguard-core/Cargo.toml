@@ -1,12 +1,14 @@
 [package]
 name = "ctxguard-core"
-version.workspace = true
+version = "0.1.9"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-description = "High-performance Rust context optimization engine for AI coding agents: multi-language Tree-sitter skeletons, log deduplication, JSON folding, tiktoken budgeting, and SHA-256 session diff caching."
+homepage = "https://ritualdev.in/ctxguard/"
+documentation = "https://docs.rs/ctxguard-core"
+readme = "README.md"
+description = "High-performance Rust context optimization engine for AI coding agents: 12-language Tree-sitter AST skeletons, log deduplication, JSON folding, tiktoken budgeting, secret redaction, and SHA-256 session diff caching."
 keywords = ["ai-agents", "mcp", "tree-sitter", "tiktoken", "context-optimization"]
 categories = ["command-line-utilities", "development-tools", "text-processing"]
 
