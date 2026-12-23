@@ -6,7 +6,7 @@ Security updates are delivered on the latest `main` release line:
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` (`v0.1.7+`) | ✅ Supported |
+| `0.1.x` (`v0.1.8+`) | ✅ Supported |
 | `< 0.1.0` | ❌ Unsupported |
 
 ## Reporting a Vulnerability

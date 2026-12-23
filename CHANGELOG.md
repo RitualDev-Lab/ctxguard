@@ -2,6 +2,10 @@
 
 All notable changes to `@ritualdev-lab/ctxguard` and `ritualdev-ctxguard` are documented here.
 
+## [0.1.8] - 2026-12-23
+- **DLP Secret Redaction Parity & Security Hardening (`#82`)**: Fixed `\b`-anchored assigned-secret regex and JSON quote boundary bypasses across TypeScript (`src/security/dlp.ts`), Rust (`crates/ctxguard-core/src/redact.rs`), Go proxy (`go-proxy/internal/align/align.go`), and Python SDK (`sdks/python/ctxguard/client.py`) so env-prefixed keys (`MY_SERVICE_API_KEY=`, `AWS_SECRET_ACCESS_KEY=`, `DATABASE_PASSWORD=`) and JSON objects (`{"api_key":"..."}`, `{"password":"..."}`) redact consistently across all engines. *(Credited to Rein.)*
+- **Dependency Hygiene**: Added `hono >= 4.13.26` override and updated `package-lock.json` (`GHSA-fchq-xxfc-3c5m`).
+
 ## [0.1.7] - 2026-12-18
 - Added `--all-users` MDM fleet auto-discovery (`discoverMultiUserHomes`, `discoverMultiUserFleet`) and global IDE wiring to `ctxguard init` (`src/integrations/fleet.ts`, `src/cli/commands.ts`).
 

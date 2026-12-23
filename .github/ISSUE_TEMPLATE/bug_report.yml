@@ -44,7 +44,7 @@ body:
     attributes:
       label: ctxguard Version & Doctor Output
       description: Run `npx @ritualdev-lab/ctxguard doctor` and paste the version/runtime summary.
-      placeholder: "v0.1.7 / Node v22 / native Rust enabled"
+      placeholder: "v0.1.8 / Node v22 / native Rust enabled"
     validations:
       required: true
   - type: dropdown
