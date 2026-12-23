@@ -58,7 +58,7 @@
     "@biomejs/biome": "^1.9.4",
     "@types/node": "^26.6.11",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^7.1.2"
   },
   "engines": {
     "node": ">=20.0.0"
