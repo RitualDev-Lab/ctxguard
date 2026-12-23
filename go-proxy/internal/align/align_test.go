@@ -223,3 +223,52 @@ func TestCrossProviderTranslationAndFailover(t *testing.T) {
 		t.Fatalf("unexpected openai translation: ep=%s payload=%+v", ep, payload)
 	}
 }
+
+func TestRedactSecretsCatchesEnvPrefixedJSONAndBareAssignments(t *testing.T) {
+	input := strings.Join([]string{
+		`MY_SERVICE_API_KEY=Xk9pL2mQ7vR4tW8zB1nC6yD3`,
+		`AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY`,
+		`DATABASE_PASSWORD="P4ssw0rdValueWithHighEntropy99"`,
+		`{"api_key":"Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr","password":"Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji"}`,
+		`api_key: Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk`,
+		`GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234`,
+		`tokenizer_model=claude-3-5-sonnet-20241022`,
+		`public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De`,
+		`MY_API_KEY=your_lowercase_placeholder_key_value`,
+	}, "\n")
+
+	out, count, types := RedactSecrets(input)
+	if count < 7 {
+		t.Fatalf("expected >=7 redactions, got %d (%v)\n%s", count, types, out)
+	}
+	for _, leaked := range []string{
+		"Xk9pL2mQ7vR4tW8zB1nC6yD3",
+		"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		"P4ssw0rdValueWithHighEntropy99",
+		"Ab3Cd5Ef7Gh9Ij1Kl3Mn5Op7Qr",
+		"Zy9Xw7Vu5Ts3Rq1Po9Nm7Lk5Ji",
+		"Qw8Er6Ty4Ui2Op0As9Df7Gh5Jk",
+		"ghp_1234567890",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("secret %q leaked in output:\n%s", leaked, out)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED:high_entropy_secret]") || !strings.Contains(out, "[REDACTED:github_token]") {
+		t.Fatalf("missing expected placeholders in output:\n%s", out)
+	}
+	if !strings.Contains(out, "tokenizer_model=claude-3-5-sonnet-20241022") {
+		t.Fatalf("benign tokenizer_model was altered:\n%s", out)
+	}
+	if !strings.Contains(out, "public_key=Mn9Pq7Rs5Tu3Vw1Xy8Za6Bc4De") {
+		t.Fatalf("benign public_key was altered:\n%s", out)
+	}
+	if !strings.Contains(out, "MY_API_KEY=your_lowercase_placeholder_key_value") {
+		t.Fatalf("lowercase placeholder was altered:\n%s", out)
+	}
+
+	out2, count2, _ := RedactSecrets(out)
+	if count2 != 0 || out2 != out {
+		t.Fatalf("expected idempotent redaction, got count=%d", count2)
+	}
+}
